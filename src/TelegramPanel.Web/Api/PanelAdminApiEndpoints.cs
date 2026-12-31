@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 using TelegramPanel.Web.ExternalApi;
+using TelegramPanel.Web.OpenApi;
 using TelegramPanel.Core.BatchTasks;
 using TelegramPanel.Core.Interfaces;
 using TelegramPanel.Core.Models;
@@ -17,6 +18,7 @@ using TelegramPanel.Core.Services;
 using TelegramPanel.Core.Services.Proxy;
 using TelegramPanel.Core.Services.Telegram;
 using TelegramPanel.Core.Utils;
+using TelegramPanel.Data;
 using TelegramPanel.Data.Entities;
 using TelegramPanel.Modules;
 using TelegramPanel.Web.Modules;
@@ -66,17 +68,18 @@ public static class PanelAdminApiEndpoints
             secured.RequireAuthorization();
 
         secured.MapProxyManagementApi();
+        secured.MapAccessTokens();
         secured.MapModuleRepositoryApi();
+        secured.MapGet("/avatars/{kind}/{id:int}", PanelAvatarService.GetAsync);
 
         secured.MapGet("/summary", GetSummaryAsync);
 
-        secured.MapGet("/account-categories", async (AccountCategoryManagementService categories) =>
+        secured.MapGet("/account-categories", async (AppDbContext db, CancellationToken cancellationToken) =>
         {
-            var items = (await categories.GetAllCategoriesAsync())
-                .OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
-                .Select(ToDto)
-                .ToList();
-            return Results.Ok(items);
+            var items = await db.AccountCategories.AsNoTracking()
+                .Select(c => new AccountCategoryDto(c.Id, c.Name, c.Color, c.Description, c.ExcludeFromOperations, c.Accounts.Count))
+                .ToListAsync(cancellationToken);
+            return Results.Ok(items.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase));
         });
         secured.MapPost("/account-categories", CreateAccountCategoryAsync);
         secured.MapPut("/account-categories/{id:int}", UpdateAccountCategoryAsync);
@@ -116,12 +119,17 @@ public static class PanelAdminApiEndpoints
         secured.MapGet("/accounts/{id:int}/login-email", GetLoginEmailAsync);
         secured.MapPost("/accounts/{id:int}/login-email", SetLoginEmailAsync);
         secured.MapPost("/accounts/{id:int}/login-email/confirm", ConfirmLoginEmailAsync);
+        secured.MapPost("/accounts/{id:int}/change-phone/send-code", SendChangePhoneCodeAsync);
+        secured.MapPost("/accounts/{id:int}/change-phone/resend", ResendChangePhoneCodeAsync);
+        secured.MapPost("/accounts/{id:int}/change-phone/confirm", ConfirmChangePhoneAsync);
+        secured.MapPost("/accounts/{id:int}/change-phone/cancel", CancelChangePhoneAsync);
         secured.MapPost("/accounts/batch/recovery-email", BatchChangeTwoFactorRecoveryEmailAsync);
         ConfigureAccountImportZipLimits(
             secured.MapPost("/accounts/import/zip", ImportAccountsZipAsync)
                 .DisableAntiforgery());
         secured.MapPost("/accounts/import/session-files", ImportAccountsSessionFilesAsync).DisableAntiforgery();
         secured.MapPost("/accounts/import/string-session", ImportAccountsStringSessionAsync);
+        secured.MapGet("/accounts/login/options", GetLoginAccountOptionsAsync);
         secured.MapPost("/accounts/login/start", StartAccountLoginAsync);
         secured.MapPost("/accounts/login/qr/start", StartAccountQrLoginAsync);
         secured.MapPost("/accounts/login/qr/poll", PollAccountQrLoginAsync);
@@ -133,9 +141,11 @@ public static class PanelAdminApiEndpoints
         secured.MapPost("/accounts/login/reset", ResetAccountLoginAsync);
 
         secured.MapGet("/operation-accounts", GetOperationAccountsAsync);
+        secured.MapGet("/chat-assignment-options", GetChatAssignmentOptionsAsync);
 
         secured.MapGet("/settings", GetSettingsAsync);
         secured.MapGet("/settings/device-profiles", GetDeviceProfilesAsync);
+        secured.MapPut("/settings/device-profiles", SaveDefaultDeviceProfileAsync);
         secured.MapPost("/version-info/check", CheckVersionInfoAsync);
         secured.MapPost("/version-info/apply", ApplyVersionUpdateAsync);
         secured.MapPost("/version-info/mode", SaveUpdateModeAsync);
@@ -150,6 +160,7 @@ public static class PanelAdminApiEndpoints
         secured.MapPost("/settings/batch", SaveBatchSettingsAsync);
         secured.MapPost("/settings/time-zone", SaveTimeZoneSettingsAsync);
         secured.MapPost("/settings/sync", SaveSyncSettingsAsync);
+        secured.MapPost("/settings/account-online-mode", SaveAccountOnlineModeAsync);
         secured.MapPost("/settings/sync-now", StartSyncNowAsync);
         secured.MapPost("/settings/bot-auto-sync", SaveBotAutoSyncSettingsAsync);
         secured.MapPost("/settings/telegram-status", SaveTelegramStatusSettingsAsync);
@@ -164,9 +175,10 @@ public static class PanelAdminApiEndpoints
 
         secured.MapGet("/channels", GetChannelsPageAsync);
         secured.MapGet("/channels/{id:int}", GetChannelDetailAsync);
-        secured.MapGet("/channels/{id:int}/admins", GetChannelAdminsAsync);
+        secured.MapGet("/channels/{id:int}/admins", GetChannelAdminsAsync).AddEndpointFilter(HandleChatOperationAsync);
         secured.MapPost("/channels", CreateChannelAsync);
-        secured.MapPut("/channels/{id:int}", UpdateChannelAsync).DisableAntiforgery();
+        secured.MapPut("/channels/{id:int}", UpdateChannelAsync).DisableAntiforgery().AddEndpointFilter(HandleChatOperationAsync);
+        secured.MapPatch("/channels/{id:int}/profile", PatchChannelProfileAsync).AddEndpointFilter(HandleChatOperationAsync);
         secured.MapPatch("/channels/{id:int}/group", SetChannelGroupAsync);
         secured.MapDelete("/channels/{id:int}", DeleteChannelAsync);
         secured.MapPost("/channels/batch/group", BatchSetChannelGroupAsync);
@@ -175,9 +187,9 @@ public static class PanelAdminApiEndpoints
         secured.MapPost("/channels/batch/admins", BatchSetChannelAdminsAsync);
         secured.MapPost("/channels/batch/kick", BatchKickChannelUsersAsync);
         secured.MapPost("/channels/sync", SyncChannelsAsync);
-        secured.MapPost("/channels/{id:int}/export-link", ExportChannelLinkAsync);
-        secured.MapPost("/channels/{id:int}/leave", LeaveChannelAsync);
-        secured.MapPost("/channels/{id:int}/disband", DisbandChannelAsync);
+        secured.MapPost("/channels/{id:int}/export-link", ExportChannelLinkAsync).AddEndpointFilter(HandleChatOperationAsync);
+        secured.MapPost("/channels/{id:int}/leave", LeaveChannelAsync).AddEndpointFilter(HandleChatOperationAsync);
+        secured.MapPost("/channels/{id:int}/disband", DisbandChannelAsync).AddEndpointFilter(HandleChatOperationAsync);
         secured.MapPost("/channels/{id:int}/transfer-owner", TransferChannelOwnerAsync);
 
         secured.MapGet("/channel-groups", GetChannelGroupsAsync);
@@ -188,10 +200,10 @@ public static class PanelAdminApiEndpoints
 
         secured.MapGet("/groups", GetGroupsPageAsync);
         secured.MapGet("/groups/{id:int}", GetGroupDetailAsync);
-        secured.MapGet("/groups/{id:int}/admins", GetGroupAdminsAsync);
+        secured.MapGet("/groups/{id:int}/admins", GetGroupAdminsAsync).AddEndpointFilter(HandleChatOperationAsync);
         MapGroupAdminKickEndpoint(secured);
         secured.MapPost("/groups", CreateGroupAsync);
-        secured.MapPut("/groups/{id:int}", UpdateGroupAsync).DisableAntiforgery();
+        secured.MapPut("/groups/{id:int}", UpdateGroupAsync).DisableAntiforgery().AddEndpointFilter(HandleChatOperationAsync);
         secured.MapPatch("/groups/{id:int}/category", SetGroupCategoryAsync);
         secured.MapDelete("/groups/{id:int}", DeleteGroupAsync);
         secured.MapPost("/groups/batch/category", BatchSetGroupCategoryAsync);
@@ -200,9 +212,9 @@ public static class PanelAdminApiEndpoints
         secured.MapPost("/groups/batch/admins", BatchSetGroupAdminsAsync);
         secured.MapPost("/groups/batch/kick", BatchKickGroupUsersAsync);
         secured.MapPost("/groups/sync", SyncGroupsAsync);
-        secured.MapPost("/groups/{id:int}/export-link", ExportGroupLinkAsync);
-        secured.MapPost("/groups/{id:int}/leave", LeaveGroupAsync);
-        secured.MapPost("/groups/{id:int}/disband", DisbandGroupAsync);
+        secured.MapPost("/groups/{id:int}/export-link", ExportGroupLinkAsync).AddEndpointFilter(HandleChatOperationAsync);
+        secured.MapPost("/groups/{id:int}/leave", LeaveGroupAsync).AddEndpointFilter(HandleChatOperationAsync);
+        secured.MapPost("/groups/{id:int}/disband", DisbandGroupAsync).AddEndpointFilter(HandleChatOperationAsync);
         secured.MapPost("/groups/{id:int}/transfer-owner", TransferGroupOwnerAsync);
 
         secured.MapGet("/group-categories", GetGroupCategoriesAsync);
@@ -222,8 +234,8 @@ public static class PanelAdminApiEndpoints
         secured.MapDelete("/bot-channel-categories/{id:int}", DeleteBotChannelCategoryAsync);
         secured.MapGet("/bot-channels", GetBotChannelsPageAsync);
         secured.MapGet("/bot-channels/{id:int}", GetBotChannelDetailAsync);
-        secured.MapGet("/bot-channels/{id:int}/admins", GetBotChannelAdminsAsync);
-        secured.MapPut("/bot-channels/{id:int}", UpdateBotChannelAsync).DisableAntiforgery();
+        secured.MapGet("/bot-channels/{id:int}/admins", GetBotChannelAdminsAsync).AddEndpointFilter(HandleChatOperationAsync);
+        secured.MapPut("/bot-channels/{id:int}", UpdateBotChannelAsync).DisableAntiforgery().AddEndpointFilter(HandleChatOperationAsync);
         secured.MapPatch("/bot-channels/{id:int}/category", SetBotChannelCategoryAsync);
         secured.MapPost("/bot-channels/batch/category", BatchSetBotChannelCategoryAsync);
         secured.MapPost("/bot-channels/batch/delete", BatchDeleteBotChannelsAsync);
@@ -243,12 +255,19 @@ public static class PanelAdminApiEndpoints
         secured.MapPost("/bot-channels/admin-defaults/account", SaveChannelAdminDefaultsAsync);
         secured.MapGet("/bot-channels/admin-defaults/bot", GetBotChannelAdminDefaultsAsync);
         secured.MapPost("/bot-channels/admin-defaults/bot", SaveBotChannelAdminDefaultsAsync);
-        secured.MapPost("/bot-channels/tasks/admins-by-account", CreateBotAdminsByAccountTaskAsync);
-        secured.MapPost("/bot-channels/tasks/admins-by-bot", CreateBotAdminsByBotTaskAsync);
+        secured.MapPost("/bot-channels/tasks/admin-permissions", GetBotChannelAdminPermissionsAsync).AddEndpointFilter(HandleChatOperationAsync);
+        secured.MapPost("/bot-channels/tasks/admins-by-account", CreateBotAdminsByAccountTaskAsync).AddEndpointFilter(HandleChatOperationAsync);
+        secured.MapPost("/bot-channels/tasks/admins-by-bot", CreateBotAdminsByBotTaskAsync).AddEndpointFilter(HandleChatOperationAsync);
         secured.MapPost("/bot-channels/sync", SyncBotChannelsAsync);
-        secured.MapPost("/bot-channels/{id:int}/export-link", ExportBotChannelLinkAsync);
+        secured.MapPost("/bot-channels/{id:int}/export-link", ExportBotChannelLinkAsync).AddEndpointFilter(HandleChatOperationAsync);
 
         secured.MapGet("/tasks", GetTasksAsync);
+        secured.MapGet("/tasks/form-defaults", (IConfiguration configuration) => Results.Ok(new
+        {
+            aiDefaultModel = configuration["AI:OpenAI:DefaultModel"] ?? "",
+            aiPresetModels = ReadAiPresetModels(configuration),
+            cloudMailDomain = configuration["CloudMail:Domain"] ?? ""
+        }));
         secured.MapGet("/tasks/{id:int}", GetTaskAsync);
         secured.MapPost("/tasks", CreateTaskAsync);
         secured.MapPatch("/tasks/{id:int}", UpdateTaskAsync);
@@ -281,6 +300,17 @@ public static class PanelAdminApiEndpoints
         });
 
         secured.MapGet("/data-dictionaries", GetDataDictionariesAsync);
+        secured.MapGet("/data-dictionaries/summaries", async (
+            bool? availableOnly, DataDictionaryService dictionaries, CancellationToken cancellationToken) =>
+            Results.Ok(await dictionaries.GetSummariesAsync(availableOnly == true, cancellationToken)));
+        secured.MapGet("/data-dictionaries/{id:int}", async (
+            int id, DataDictionaryService dictionaries, CancellationToken cancellationToken) =>
+        {
+            var dictionary = await dictionaries.GetAsync(id, cancellationToken);
+            return dictionary == null
+                ? Results.NotFound(new OperationResultDto(false, "字典不存在"))
+                : Results.Ok(ToDto(dictionary));
+        });
         secured.MapPost("/data-dictionaries/text", SaveTextDictionaryAsync);
         secured.MapPost("/data-dictionaries/image", SaveImageDictionaryAsync).DisableAntiforgery();
         secured.MapPatch("/data-dictionaries/{id:int}/enabled", SetDictionaryEnabledAsync);
@@ -382,9 +412,8 @@ public static class PanelAdminApiEndpoints
         var accountCounts = await accounts.CountDashboardAsync(cancellationToken);
         var channelCount = await channels.GetTotalChannelCountAsync();
         var groupCount = await groups.GetTotalGroupCountAsync();
-        var activeTaskItems = (await tasks.GetActiveTasksAsync(cancellationToken)).ToList();
-        var recentTasks = (await tasks.GetRecentTasksAsync(10)).ToList();
-        var activeTaskCount = activeTaskItems.Count;
+        var (activeTaskItems, activeTaskCount) = await tasks.GetActiveTaskPreviewAsync(20, cancellationToken);
+        var recentTasks = await tasks.GetRecentTasksAsync(10);
         var enabledScheduledTaskCount = await scheduledTasks.CountEnabledAsync(cancellationToken);
         var dictionaryCount = await dictionaries.CountAsync(cancellationToken);
 
@@ -398,7 +427,7 @@ public static class PanelAdminApiEndpoints
             accountCounts.Normal,
             accountCounts.Limited,
             accountCounts.Invalid,
-            activeTaskItems.Take(20).Select(task => ToTaskListDto(task)).ToList(),
+            activeTaskItems.Select(task => ToTaskListDto(task)).ToList(),
             recentTasks.Select(task => ToTaskListDto(task)).ToList()));
     }
 
@@ -462,9 +491,7 @@ public static class PanelAdminApiEndpoints
         if (category == null)
             return Results.NotFound(new OperationResultDto(false, "分类不存在"));
 
-        var accounts = await accountManagement.QueryAccountsAsync(id, null, false, cancellationToken);
-        foreach (var account in accounts)
-            await accountManagement.UpdateAccountCategoryAsync(account.Id, null);
+        await accountManagement.SetCategoriesAsync([], id, replaceAssignments: true, cancellationToken);
 
         await categoryManagement.DeleteCategoryAsync(id);
         return Results.Ok(new OperationResultDto(true, "分类已删除"));
@@ -481,24 +508,21 @@ public static class PanelAdminApiEndpoints
         if (category == null)
             return Results.NotFound(new OperationResultDto(false, "分类不存在"));
 
-        var selectedIds = NormalizeIds(request.AccountIds).ToHashSet();
-        var currentlyInCategory = await accountManagement.QueryAccountsAsync(id, null, false, cancellationToken);
-        foreach (var account in currentlyInCategory.Where(x => !selectedIds.Contains(x.Id)))
-            await accountManagement.UpdateAccountCategoryAsync(account.Id, null);
-
-        foreach (var accountId in selectedIds)
-            await accountManagement.UpdateAccountCategoryAsync(accountId, id);
+        var selectedIds = NormalizeIds(request.AccountIds);
+        await accountManagement.SetCategoriesAsync(selectedIds, id, replaceAssignments: true, cancellationToken);
 
         return Results.Ok(new OperationResultDto(true, "分类绑定已保存"));
     }
 
-    private static async Task<IResult> GetAccountsAsync(
+    internal static async Task<IResult> GetAccountsAsync(
         int? categoryId,
         string? search,
         bool? onlyWaste,
         int? page,
         int? pageSize,
         AccountManagementService accountManagement,
+        AppDbContext db,
+        IConfiguration configuration,
         CancellationToken cancellationToken)
     {
         var pageIndex = Math.Max(0, (page ?? 1) - 1);
@@ -512,8 +536,19 @@ public static class PanelAdminApiEndpoints
             onlyWaste == true,
             cancellationToken);
 
+        // 全局引用只读一次检测快照，不能把继承的路由当成账号直接绑定。
+        AccountProxyStatusDto? globalProxyStatus = null;
+        if (items.Any(a => a.ProxyId == null && a.UseGlobalProxy)
+            && GlobalTelegramProxyConfiguration.GetSelectedProxyId(configuration) is int proxyId)
+        {
+            globalProxyStatus = await db.OutboundProxies.AsNoTracking()
+                .Where(p => p.Id == proxyId)
+                .Select(p => new AccountProxyStatusDto(p.Id, p.Protocol, p.IsEnabled, p.TestStatus, p.LastTestedAtUtc))
+                .SingleOrDefaultAsync(cancellationToken);
+        }
+
         return Results.Ok(new PagedResultDto<AccountListItemDto>(
-            items.Select(ToDto).ToList(),
+            items.Select(account => ToDto(account, globalProxyStatus)).ToList(),
             total,
             pageIndex + 1,
             size));
@@ -523,30 +558,27 @@ public static class PanelAdminApiEndpoints
         int id,
         AccountManagementService accountManagement)
     {
-        var account = await accountManagement.GetAccountAsync(id);
+        var account = await accountManagement.GetForOperationAsync(id);
         return account == null ? Results.NotFound(new OperationResultDto(false, "账号不存在")) : Results.Ok(ToDetailDto(account));
     }
 
     private static async Task<IResult> UpdateAccountAsync(
         int id,
         UpdateAccountRequestDto request,
-        AccountManagementService accountManagement,
-        IConfiguration configuration)
+        AccountManagementService accountManagement)
     {
-        var account = await accountManagement.GetAccountAsync(id);
+        var account = await accountManagement.GetForOperationAsync(id);
         if (account == null)
             return Results.NotFound(new OperationResultDto(false, "账号不存在"));
+
+        if (request.DeviceProfileKey != null && !string.Equals(
+                request.DeviceProfileKey.Trim(), account.DeviceProfileKey ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+            return Results.BadRequest(new OperationResultDto(false, "该账号的设备参数已固定，无法切换或清空画像"));
 
         account.Remark = NormalizeRemark(request.Remark);
         account.TwoFactorPassword = NormalizeNullable(request.TwoFactorPassword);
         if (request.CategoryId.HasValue)
             account.CategoryId = request.CategoryId.Value <= 0 ? null : request.CategoryId.Value;
-        if (request.DeviceProfileKey != null)
-        {
-            if (!TelegramDeviceProfileCatalog.TryNormalizeSelectableKey(configuration, request.DeviceProfileKey, out var profileKey))
-                return Results.BadRequest(new OperationResultDto(false, "设备指纹不存在或已停用"));
-            account.DeviceProfileKey = profileKey;
-        }
         await accountManagement.UpdateAccountAsync(account);
         return Results.Ok(ToDetailDto(account));
     }
@@ -612,34 +644,46 @@ public static class PanelAdminApiEndpoints
 
     private static async Task<IResult> BatchSetAccountCategoryAsync(
         BatchSetAccountCategoryRequestDto request,
-        AccountManagementService accountManagement)
+        AccountManagementService accountManagement,
+        CancellationToken cancellationToken)
     {
         var ids = NormalizeIds(request.AccountIds);
         if (ids.Count == 0)
             return Results.BadRequest(new OperationResultDto(false, "请先选择账号"));
 
         var categoryId = request.CategoryId is > 0 ? request.CategoryId : null;
-        foreach (var id in ids)
-            await accountManagement.UpdateAccountCategoryAsync(id, categoryId);
+        await accountManagement.SetCategoriesAsync(ids, categoryId, replaceAssignments: false, cancellationToken);
 
         return Results.Ok(new OperationResultDto(true, $"分类已更新：{ids.Count} 个账号"));
     }
 
+    // 批量结果与风险提示只需展示信息和时间。实际操作按 ID 重新检查账号及代理。
+    internal static Task<Dictionary<int, Account>> LoadAccountSummariesAsync(
+        AppDbContext db, IReadOnlyList<int> ids, CancellationToken cancellationToken) =>
+        db.Accounts.AsNoTracking().Where(a => ids.Contains(a.Id))
+            .Select(a => new Account
+            {
+                Id = a.Id, DisplayNumber = a.DisplayNumber, Phone = a.Phone,
+                DisplayPhone = PhoneNumberFormatter.FormatWithCountryCode(a.Phone),
+                CreatedAt = a.CreatedAt, LastLoginAt = a.LastLoginAt, LastSyncAt = a.LastSyncAt
+            }).ToDictionaryAsync(a => a.Id, cancellationToken);
+
     private static async Task<IResult> BatchDeleteAccountsAsync(
         BatchAccountIdsRequestDto request,
-        AccountManagementService accountManagement)
+        AccountManagementService accountManagement,
+        AppDbContext db, CancellationToken cancellationToken)
     {
         var ids = NormalizeIds(request.AccountIds);
         if (ids.Count == 0)
             return Results.BadRequest(new OperationResultDto(false, "请先选择账号"));
 
+        var accounts = await LoadAccountSummariesAsync(db, ids, cancellationToken);
         var results = new List<AccountOperationItemDto>();
         foreach (var id in ids)
         {
             try
             {
-                var account = await accountManagement.GetAccountAsync(id);
-                var phone = account?.DisplayPhone;
+                var phone = accounts.GetValueOrDefault(id)?.DisplayPhone;
                 await accountManagement.DeleteAccountAsync(id);
                 results.Add(new AccountOperationItemDto(id, phone, true, "已删除", null));
             }
@@ -654,17 +698,19 @@ public static class PanelAdminApiEndpoints
 
     private static async Task<IResult> BatchKickAllOtherDevicesAsync(
         BatchAccountIdsRequestDto request,
-        AccountManagementService accountManagement,
-        AccountTelegramToolsService accountTools)
+        AppDbContext db,
+        AccountTelegramToolsService accountTools,
+        CancellationToken cancellationToken)
     {
         var ids = NormalizeIds(request.AccountIds);
         if (ids.Count == 0)
             return Results.BadRequest(new OperationResultDto(false, "请先选择账号"));
 
+        var accounts = await LoadAccountSummariesAsync(db, ids, cancellationToken);
         var results = new List<AccountOperationItemDto>();
         foreach (var id in ids)
         {
-            var account = await accountManagement.GetAccountAsync(id);
+            var account = accounts.GetValueOrDefault(id);
             try
             {
                 var ok = await accountTools.KickAllOtherAuthorizationsAsync(id);
@@ -679,8 +725,9 @@ public static class PanelAdminApiEndpoints
         return Results.Ok(new AccountBatchOperationResultDto(results.Count(x => x.Success), results.Count(x => !x.Success), results));
     }
 
-    private static async Task<IResult> CleanupWasteAccountsAsync(
+    internal static async Task<IResult> CleanupWasteAccountsAsync(
         CleanupWasteAccountsRequestDto request,
+        AppDbContext db,
         AccountManagementService accountManagement,
         AccountTelegramToolsService accountTools,
         CancellationToken cancellationToken)
@@ -690,12 +737,8 @@ public static class PanelAdminApiEndpoints
         if (scope == "selected")
         {
             var ids = NormalizeIds(request.AccountIds);
-            foreach (var id in ids)
-            {
-                var account = await accountManagement.GetAccountAsync(id);
-                if (account != null)
-                    targets.Add(account);
-            }
+            var selected = await LoadAccountSummariesAsync(db, ids, cancellationToken);
+            targets.AddRange(ids.Where(selected.ContainsKey).Select(id => selected[id]));
         }
         else if (scope == "filtered")
         {
@@ -720,22 +763,22 @@ public static class PanelAdminApiEndpoints
         var results = new List<AccountOperationItemDto>();
         foreach (var account in targets.GroupBy(x => x.Id).Select(x => x.First()))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 var status = await accountTools.RefreshAccountStatusAsync(
                     account.Id,
                     probeCreateChannel: request.ProbeCreateChannel == true,
                     cancellationToken: cancellationToken);
-                if (!TelegramAccountWasteJudge.TryGetWasteReason(status, out var reason))
-                {
-                    skipped++;
-                    results.Add(new AccountOperationItemDto(account.Id, account.DisplayPhone, true, "跳过", "未判定为废号"));
-                    continue;
-                }
-
-                await accountManagement.PurgeAccountAsync(account.Id, cancellationToken);
-                deleted++;
-                results.Add(new AccountOperationItemDto(account.Id, account.DisplayPhone, true, "已清理", reason));
+                var result = await accountManagement.TryPurgeWasteAccountAsync(account.Id, status, cancellationToken);
+                if (result.Deleted) deleted++;
+                else skipped++;
+                results.Add(new AccountOperationItemDto(account.Id, account.DisplayPhone, true,
+                    result.Deleted ? "已清理" : "跳过", result.Reason));
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -885,7 +928,7 @@ public static class PanelAdminApiEndpoints
 
     private static async Task<IResult> ChangeChatMembershipAsync(
         ChatMembershipRequestDto request,
-        AccountManagementService accountManagement,
+        AppDbContext db,
         AccountTelegramToolsService accountTools,
         CancellationToken cancellationToken)
     {
@@ -907,11 +950,12 @@ public static class PanelAdminApiEndpoints
         if (!join && !leave)
             return Results.BadRequest(new OperationResultDto(false, "操作类型无效"));
 
+        var accounts = await LoadAccountSummariesAsync(db, ids, cancellationToken);
         var results = new List<AccountOperationItemDto>();
         var delayMs = Math.Clamp(request.DelayMs ?? 0, 0, 60000);
         foreach (var id in ids)
         {
-            var account = await accountManagement.GetAccountAsync(id);
+            var account = accounts.GetValueOrDefault(id);
             foreach (var link in links)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -958,7 +1002,7 @@ public static class PanelAdminApiEndpoints
                     results.Add(new AccountOperationItemDto(id, account?.DisplayPhone, false, "操作失败", ex.Message));
                 }
 
-                if (delayMs > 0)
+                if (delayMs > 0 && (id != ids[^1] || link != links[^1]))
                     await Task.Delay(TimeSpan.FromMilliseconds(delayMs + Random.Shared.Next(0, 350)), cancellationToken);
             }
         }
@@ -966,9 +1010,9 @@ public static class PanelAdminApiEndpoints
         return Results.Ok(new AccountBatchOperationResultDto(results.Count(x => x.Success), results.Count(x => !x.Success), results));
     }
 
-    private static async Task<IResult> CheckChatMembershipRiskAsync(
+    internal static async Task<IResult> CheckChatMembershipRiskAsync(
         ChatMembershipRiskRequestDto request,
-        AccountManagementService accountManagement,
+        AppDbContext db,
         AccountRiskService riskService,
         CancellationToken cancellationToken)
     {
@@ -976,16 +1020,8 @@ public static class PanelAdminApiEndpoints
         if (ids.Count == 0)
             return Results.BadRequest(new OperationResultDto(false, "请先选择账号"));
 
-        var accounts = new List<Account>();
-        foreach (var id in ids)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var account = await accountManagement.GetAccountAsync(id);
-            if (account != null)
-                accounts.Add(account);
-        }
-
-        var check = riskService.CheckBatchAccounts(accounts);
+        var accounts = await LoadAccountSummariesAsync(db, ids, cancellationToken);
+        var check = riskService.CheckBatchAccounts(ids.Where(accounts.ContainsKey).Select(id => accounts[id]));
         var risky = check.RiskyAccounts.Select(ToRiskAccountDto).ToList();
         var safeIds = check.SafeAccounts.Select(x => x.Id).ToList();
 
@@ -1016,7 +1052,7 @@ public static class PanelAdminApiEndpoints
         if (!editNickname && !editBio && !editUsername && !editAvatar)
             return Results.BadRequest(new OperationResultDto(false, "请选择要修改的资料项"));
 
-        var account = await accountManagement.GetAccountAsync(id);
+        var account = await accountManagement.GetForOperationAsync(id);
         if (account == null)
             return Results.NotFound(new OperationResultDto(false, "账号不存在"));
 
@@ -1074,7 +1110,7 @@ public static class PanelAdminApiEndpoints
 
         var mode = (request.Mode ?? string.Empty).Trim().ToLowerInvariant();
         var results = new List<AccountOperationItemDto>();
-        var textDictionaryNames = (await dictionaryService.GetAllAsync(cancellationToken))
+        var textDictionaryNames = (await dictionaryService.GetSummariesAsync(false, cancellationToken))
             .Where(x => x.IsEnabled && string.Equals(x.Type, DataDictionaryTypes.Text, StringComparison.OrdinalIgnoreCase))
             .Select(x => x.Name)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -1114,7 +1150,7 @@ public static class PanelAdminApiEndpoints
         var generatedUsernames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var id in ids)
         {
-            var account = await accountManagement.GetAccountAsync(id);
+            var account = await accountManagement.GetForOperationAsync(id);
             try
             {
                 switch (mode)
@@ -1185,7 +1221,7 @@ public static class PanelAdminApiEndpoints
 
     private static async Task<IResult> BatchUpdateAvatarAsync(
         HttpRequest httpRequest,
-        AccountManagementService accountManagement,
+        AppDbContext db,
         AccountTelegramToolsService accountTools,
         ImageAssetStorageService assetStorage,
         TemplateRenderingService templateRendering,
@@ -1227,10 +1263,11 @@ public static class PanelAdminApiEndpoints
                 return Results.BadRequest(new OperationResultDto(false, "请选择图片字典"));
         }
 
+        var accounts = await LoadAccountSummariesAsync(db, ids, cancellationToken);
         var results = new List<AccountOperationItemDto>();
         foreach (var id in ids)
         {
-            var account = await accountManagement.GetAccountAsync(id);
+            var account = accounts.GetValueOrDefault(id);
             try
             {
                 bool ok;
@@ -1277,7 +1314,7 @@ public static class PanelAdminApiEndpoints
         var results = new List<AccountOperationItemDto>();
         foreach (var id in ids)
         {
-            var account = await accountManagement.GetAccountAsync(id);
+            var account = await accountManagement.GetForOperationAsync(id);
             try
             {
                 var useStoredPassword = request.UseStoredPasswords != false;
@@ -1303,7 +1340,7 @@ public static class PanelAdminApiEndpoints
 
     private static async Task<IResult> RequestTwoFactorPasswordResetAsync(
         ResetTwoFactorPasswordRequestDto request,
-        AccountManagementService accountManagement,
+        AppDbContext db,
         AccountTelegramToolsService accountTools,
         CancellationToken cancellationToken)
     {
@@ -1311,17 +1348,16 @@ public static class PanelAdminApiEndpoints
         if (ids.Count == 0)
             return Results.BadRequest(new OperationResultDto(false, "请先选择账号"));
 
+        var accounts = await LoadAccountSummariesAsync(db, ids, cancellationToken);
         var results = new List<AccountOperationItemDto>();
         foreach (var id in ids)
         {
-            var account = await accountManagement.GetAccountAsync(id);
+            var account = accounts.GetValueOrDefault(id);
             try
             {
                 var (ok, message, waitUntilUtc) = await accountTools.RequestTwoFactorPasswordResetAsync(id, cancellationToken);
-                var detail = waitUntilUtc.HasValue
-                    ? $"{message}；预计可重置时间：{waitUntilUtc.Value:yyyy-MM-dd HH:mm:ss} UTC"
-                    : message;
-                results.Add(new AccountOperationItemDto(id, account?.DisplayPhone, ok, ok ? "已申请重置" : "申请失败", detail));
+                var summary = !ok ? "申请失败" : waitUntilUtc.HasValue ? "等待重置" : "可设置新密码";
+                results.Add(new AccountOperationItemDto(id, account?.DisplayPhone, ok, summary, message));
             }
             catch (Exception ex)
             {
@@ -1348,7 +1384,7 @@ public static class PanelAdminApiEndpoints
         AccountTelegramToolsService accountTools,
         CancellationToken cancellationToken)
     {
-        var account = await accountManagement.GetAccountAsync(id);
+        var account = await accountManagement.GetForOperationAsync(id);
         var currentPassword = string.IsNullOrWhiteSpace(request.CurrentPassword) ? account?.TwoFactorPassword : request.CurrentPassword;
         var (success, error, pattern) = await accountTools.SetTwoFactorRecoveryEmailAsync(id, currentPassword, request.Email ?? "", cancellationToken);
         return success
@@ -1424,6 +1460,28 @@ public static class PanelAdminApiEndpoints
             : Results.BadRequest(new OperationResultDto(false, error));
     }
 
+    private static IResult ChangePhoneResponse(ChangePhoneResult result) =>
+        result.Success ? Results.Ok(result) : Results.BadRequest(result);
+
+    private static async Task<IResult> SendChangePhoneCodeAsync(int id, ChangePhoneRequestDto request,
+        AccountTelegramToolsService tools, CancellationToken token) =>
+        ChangePhoneResponse(await tools.SendChangePhoneCodeAsync(id, request.Phone, token));
+
+    private static async Task<IResult> ResendChangePhoneCodeAsync(int id,
+        AccountTelegramToolsService tools, CancellationToken token) =>
+        ChangePhoneResponse(await tools.ResendChangePhoneCodeAsync(id, token));
+
+    private static async Task<IResult> ConfirmChangePhoneAsync(int id, ConfirmChangePhoneRequestDto request,
+        AccountTelegramToolsService tools, CancellationToken token) =>
+        ChangePhoneResponse(await tools.ConfirmChangePhoneAsync(id, request.Code, token));
+
+    private static async Task<IResult> CancelChangePhoneAsync(int id,
+        AccountTelegramToolsService tools, CancellationToken token)
+    {
+        await tools.CancelChangePhoneAsync(id, token);
+        return Results.Ok(new OperationResultDto(true, "已取消换号验证"));
+    }
+
     private static async Task<IResult> BatchChangeTwoFactorRecoveryEmailAsync(
         BatchChangeRecoveryEmailRequestDto request,
         AccountManagementService accountManagement,
@@ -1459,7 +1517,7 @@ public static class PanelAdminApiEndpoints
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var account = await accountManagement.GetAccountAsync(id);
+            var account = await accountManagement.GetForOperationAsync(id);
             if (account == null)
             {
                 results.Add(new AccountOperationItemDto(id, null, false, "账号不存在", "账号不存在或已被删除"));
@@ -1919,8 +1977,6 @@ public static class PanelAdminApiEndpoints
         if (!httpRequest.HasFormContentType)
             return Results.BadRequest(new OperationResultDto(false, "请使用 multipart/form-data 上传 session 文件"));
 
-
-
         var form = await httpRequest.ReadFormAsync(cancellationToken);
         var files = form.Files.GetFiles("files");
         if (files.Count == 0)
@@ -1928,6 +1984,11 @@ public static class PanelAdminApiEndpoints
         if (files.Any(x => x.Length > 10L * 1024 * 1024))
             return Results.BadRequest(new OperationResultDto(false, "单个 Session 文件不能超过 10MB"));
 
+        var accountId = ParseNullableInt(form["accountId"]);
+        if (!string.IsNullOrWhiteSpace(form["accountId"]) && accountId == null)
+            return Results.BadRequest(new OperationResultDto(false, "请选择有效的已有账号"));
+        if (accountId.HasValue && files.Count != 1)
+            return Results.BadRequest(new OperationResultDto(false, "选择已有账号时请只上传该账号的一个 Session 文件"));
         var categoryId = ParseNullableInt(form["categoryId"]);
         var deviceProfileKey = NormalizeNullable(form["deviceProfileKey"]);
         var proxyBinding = ParseImportProxyBinding(form["proxyStrategy"], form["proxyId"],
@@ -1948,7 +2009,7 @@ public static class PanelAdminApiEndpoints
         }
         var importFiles = new List<AccountImportFile>();
         foreach (var file in files)
-            importFiles.Add(new AccountImportFile(file.FileName, file.OpenReadStream()));
+            importFiles.Add(new AccountImportFile(file.FileName, file.OpenReadStream()) { AccountId = accountId });
 
         try
         {
@@ -1973,8 +2034,6 @@ public static class PanelAdminApiEndpoints
         AccountManagementService accountManagement,
         CancellationToken cancellationToken)
     {
-
-
         var sessionString = (request.SessionString ?? string.Empty).Trim();
         if (string.IsNullOrWhiteSpace(sessionString))
             return Results.BadRequest(new OperationResultDto(false, "请填写 StringSession"));
@@ -1994,8 +2053,19 @@ public static class PanelAdminApiEndpoints
             request.CategoryId,
             proxyBinding,
             cancellationToken,
-            request.DeviceProfileKey);
+            request.DeviceProfileKey,
+            request.AccountId);
         return Results.Ok(await BuildImportResponseAsync(new[] { result }, accountManagement));
+    }
+
+    internal static async Task<IResult> GetLoginAccountOptionsAsync(AppDbContext db, CancellationToken cancellationToken)
+    {
+        // 重新登录需要能找到已停用或不参与业务操作的账号，凭据只在选中后单独读取。
+        var options = await db.Accounts.AsNoTracking().OrderByDescending(a => a.Id)
+            .Select(a => new LoginAccountOptionDto(a.Id, a.DisplayNumber,
+                PhoneNumberFormatter.FormatWithCountryCode(a.Phone), a.Nickname, a.Username))
+            .ToListAsync(cancellationToken);
+        return Results.Ok(options);
     }
 
     private static async Task<IResult> StartAccountLoginAsync(
@@ -2007,9 +2077,9 @@ public static class PanelAdminApiEndpoints
         IConfiguration configuration,
         CancellationToken cancellationToken)
     {
-
-
-        var phone = (request.Phone ?? string.Empty).Trim();
+        var phone = PhoneNumberFormatter.NormalizeToDigits(request.Phone);
+        if (phone.StartsWith("00", StringComparison.Ordinal))
+            phone = phone[2..];
         if (string.IsNullOrWhiteSpace(phone))
             return Results.BadRequest(new OperationResultDto(false, "请输入手机号（包含国家代码）"));
 
@@ -2020,16 +2090,6 @@ public static class PanelAdminApiEndpoints
                 request.LoginId,
                 loginProxy,
                 accountManagement);
-        TelegramApiCredentials apiCredentials;
-        try
-        {
-            var existingAccount = await accountManagement.GetAccountByPhoneAsync(phone);
-            apiCredentials = await apiProfilePool.SelectForAccountAsync(existingAccount, accountManagement);
-        }
-        catch (Exception ex)
-        {
-            return Results.BadRequest(new OperationResultDto(false, ex.Message));
-        }
         AccountLoginProxyStateLease? reuseLease = null;
         AccountLoginProxyState proxyState;
         try
@@ -2040,6 +2100,8 @@ public static class PanelAdminApiEndpoints
                     loginId,
                     request.ProxyStrategy,
                     request.ProxyId);
+                if (reuseLease.State.Login?.Phone != phone)
+                    throw new ArgumentException("当前登录已绑定其他账号，请先重置登录");
                 try
                 {
                     await accountService.ReleaseClientStrictAsync(loginId);
@@ -2060,6 +2122,8 @@ public static class PanelAdminApiEndpoints
             }
             else
             {
+                var existing = await accountManagement.GetAccountByPhoneAsync(phone);
+                var login = apiProfilePool.PrepareLogin(existing, request.DeviceProfileKey, phone);
                 proxyState = await loginProxy.PrepareAsync(
                     loginId,
                     request.ProxyStrategy,
@@ -2067,7 +2131,8 @@ public static class PanelAdminApiEndpoints
                     cancellationToken,
                     request.DeviceProfileKey,
                     request.AcceptWarpTerms,
-                    request.WarpRequestId);
+                    request.WarpRequestId,
+                    login);
             }
         }
         catch (Exception ex) when (IsLoginProxyInputError(ex))
@@ -2083,6 +2148,7 @@ public static class PanelAdminApiEndpoints
 
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             await loginProxy.QuiesceExistingAccountAsync(loginId, phone, cancellationToken);
         }
         catch (Exception ex)
@@ -2101,12 +2167,14 @@ public static class PanelAdminApiEndpoints
         LoginResult result;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             result = await accountService.StartLoginAsync(
                 loginId,
                 phone,
                 proxyState.Resolution,
-                apiCredentials,
-                proxyState.DeviceProfileKey);
+                proxyState.Login!);
+            // 登录调用本身无法取消。页面已离开时，沿用下方清理流程回收尚未交付的登录会话。
+            cancellationToken.ThrowIfCancellationRequested();
         }
         catch (Exception ex) when (IsLoginProxyInputError(ex))
         {
@@ -2148,8 +2216,6 @@ public static class PanelAdminApiEndpoints
         IConfiguration configuration,
         CancellationToken cancellationToken)
     {
-
-
         var reuseLoginId = request.LoginId > 0 && loginProxy.HasState(request.LoginId);
         var loginId = reuseLoginId
             ? request.LoginId
@@ -2157,15 +2223,6 @@ public static class PanelAdminApiEndpoints
                 request.LoginId,
                 loginProxy,
                 accountManagement);
-        TelegramApiCredentials apiCredentials;
-        try
-        {
-            apiCredentials = await apiProfilePool.SelectForNewAccountAsync(accountManagement);
-        }
-        catch (Exception ex)
-        {
-            return Results.Ok(new AccountQrLoginResponseDto(false, request.LoginId, "failed", ex.Message, null, null, null));
-        }
         AccountLoginProxyStateLease? reuseLease = null;
         AccountLoginProxyState proxyState;
         try
@@ -2176,6 +2233,8 @@ public static class PanelAdminApiEndpoints
                     loginId,
                     request.ProxyStrategy,
                     request.ProxyId);
+                if (reuseLease.State.Login is not { Phone: null } frozen || frozen.AccountId != request.AccountId)
+                    throw new ArgumentException("二维码已绑定原账号，请先取消后再切换账号");
                 try
                 {
                     await accountService.CancelQrLoginStrictAsync(loginId);
@@ -2198,6 +2257,13 @@ public static class PanelAdminApiEndpoints
             }
             else
             {
+                Account? existing = null;
+                if (request.AccountId.HasValue)
+                {
+                    existing = await accountManagement.GetForOperationAsync(request.AccountId.Value, cancellationToken)
+                        ?? throw new ArgumentException("选择的账号已不存在，请重新选择");
+                }
+                var login = apiProfilePool.PrepareLogin(existing, request.DeviceProfileKey);
                 proxyState = await loginProxy.PrepareAsync(
                     loginId,
                     request.ProxyStrategy,
@@ -2205,7 +2271,8 @@ public static class PanelAdminApiEndpoints
                     cancellationToken,
                     request.DeviceProfileKey,
                     request.AcceptWarpTerms,
-                    request.WarpRequestId);
+                    request.WarpRequestId,
+                    login);
             }
         }
         catch (Exception ex) when (IsLoginProxyInputError(ex))
@@ -2224,11 +2291,12 @@ public static class PanelAdminApiEndpoints
         QrLoginResult result;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             result = await accountService.StartQrLoginAsync(
                 loginId,
                 proxyState.Resolution,
-                apiCredentials,
-                proxyState.DeviceProfileKey);
+                proxyState.Login!);
+            cancellationToken.ThrowIfCancellationRequested();
         }
         catch
         {
@@ -2301,28 +2369,11 @@ public static class PanelAdminApiEndpoints
     }
 
     private static async Task<IResult> CancelAccountQrLoginAsync(
-        AccountLoginSessionRequestDto request,
-        IAccountService accountService,
-        AccountLoginProxyCoordinator loginProxy)
+        AccountLoginSessionRequestDto request, AccountLoginProxyCoordinator loginProxy)
     {
-        if (request.LoginId > 0)
-        {
-            try
-            {
-                await accountService.CancelQrLoginStrictAsync(request.LoginId);
-            }
-            catch (Exception ex)
-            {
-                return Results.BadRequest(new OperationResultDto(
-                    false,
-                    $"旧二维码登录客户端无法安全停止，已保留冻结路由：{ex.Message}"));
-            }
-
-            if (!await TryAbandonLoginAsync(loginProxy, request.LoginId))
-                return Results.BadRequest(new OperationResultDto(false,
-                    "登录临时出口清理未完成，已保留冻结状态，请重试取消", "LOGIN_CLEANUP_PENDING"));
-        }
-
+        if (request.LoginId > 0 && !await TryAbandonLoginAsync(loginProxy, request.LoginId))
+            return Results.BadRequest(new OperationResultDto(false,
+                "登录临时出口清理未完成，已保留冻结状态，请重试取消", "LOGIN_CLEANUP_PENDING"));
         return Results.Ok(new OperationResultDto(true, "扫码登录会话已取消"));
     }
 
@@ -2409,40 +2460,26 @@ public static class PanelAdminApiEndpoints
     }
 
     private static async Task<IResult> ResetAccountLoginAsync(
-        AccountLoginSessionRequestDto request,
-        IAccountService accountService,
-        AccountLoginProxyCoordinator loginProxy)
+        AccountLoginSessionRequestDto request, AccountLoginProxyCoordinator loginProxy)
     {
-        if (request.LoginId > 0)
-        {
-            try
-            {
-                await accountService.ReleaseClientStrictAsync(request.LoginId);
-            }
-            catch (Exception ex)
-            {
-                return Results.BadRequest(new OperationResultDto(
-                    false,
-                    $"旧登录客户端无法安全停止，已保留冻结路由：{ex.Message}"));
-            }
-
-            if (!await TryAbandonLoginAsync(loginProxy, request.LoginId))
-                return Results.BadRequest(new OperationResultDto(false,
-                    "登录临时出口清理未完成，已保留冻结状态，请重试释放", "LOGIN_CLEANUP_PENDING"));
-        }
-
+        if (request.LoginId > 0 && !await TryAbandonLoginAsync(loginProxy, request.LoginId))
+            return Results.BadRequest(new OperationResultDto(false,
+                "登录临时出口清理未完成，已保留冻结状态，请重试释放", "LOGIN_CLEANUP_PENDING"));
         return Results.Ok(new OperationResultDto(true, "登录会话已释放"));
     }
 
-    private static async Task<IResult> GetOperationAccountsAsync(AccountManagementService accounts)
+    private static async Task<IResult> GetOperationAccountsAsync(AppDbContext db, CancellationToken cancellationToken)
     {
-        var items = (await accounts.GetAllAccountsAsync())
-            .Where(x => x.Category?.ExcludeFromOperations != true)
+        var accounts = await db.Accounts.AsNoTracking()
+            .Where(a => a.Category == null || !a.Category.ExcludeFromOperations)
+            .Select(a => new OperationAccountDto(
+                a.Id, a.DisplayNumber, PhoneNumberFormatter.FormatWithCountryCode(a.Phone), a.Nickname,
+                a.Username, a.IsActive, a.CategoryId, a.Category == null ? null : a.Category.Name))
+            .ToListAsync(cancellationToken);
+        var items = accounts
             .OrderByDescending(x => x.IsActive)
             .ThenBy(x => x.DisplayNumber)
-            .ThenBy(x => x.DisplayPhone, StringComparer.OrdinalIgnoreCase)
-            .Select(ToOperationAccountDto)
-            .ToList();
+            .ThenBy(x => x.DisplayPhone, StringComparer.OrdinalIgnoreCase);
 
         return Results.Ok(items);
     }
@@ -2452,7 +2489,9 @@ public static class PanelAdminApiEndpoints
         var localPath = LocalConfigFile.ResolvePath(configuration, environment);
         var tz = timeZone.Current;
         var offset = tz.BaseUtcOffset >= TimeSpan.Zero ? "+" + tz.BaseUtcOffset.ToString(@"hh\:mm") : "-" + tz.BaseUtcOffset.Duration().ToString(@"hh\:mm");
-        var telegramApiStatus = ReadTelegramApiRuntimeStatus(configuration);
+        var enabledPool = TelegramApiProfilePool.GetEnabledPoolProfiles(configuration);
+        var telegramApiStatus = ReadTelegramApiRuntimeStatus(enabledPool);
+        var officialProfiles = ReadOfficialApiProfiles(configuration);
         var dto = new SettingsDto(
             LocalConfigPath: localPath,
             LocalConfigExists: File.Exists(localPath),
@@ -2460,7 +2499,7 @@ public static class PanelAdminApiEndpoints
                 ReadConfiguredTelegramApiId(configuration),
                 ReadConfiguredTelegramApiHash(configuration),
                 ReadTelegramApiProfiles(configuration),
-                TelegramApiProfilePool.IsOfficialApiEnabled(configuration),
+                officialProfiles.Any(p => p.Enabled),
                 TelegramDeviceProfileCatalog.ReadProfiles(configuration).Select(ToDto).ToList(),
                 TelegramDeviceProfileCatalog.ResolveDefaultKey(configuration),
                 telegramApiStatus.EffectiveApiId,
@@ -2468,14 +2507,20 @@ public static class PanelAdminApiEndpoints
                 telegramApiStatus.EffectiveApiName,
                 TelegramApiProfilePool.OfficialAndroidApiId.ToString(CultureInfo.InvariantCulture),
                 TelegramApiProfilePool.OfficialAndroidApiName,
-                telegramApiStatus.HasUsableApi),
+                telegramApiStatus.HasUsableApi)
+            {
+                OfficialApiProfiles = officialProfiles,
+                AvailableApiCount = enabledPool.Count,
+                ApiPlatform = TelegramApiPlatform.Normalize(int.TryParse(configuration["Telegram:ApiId"], out var legacyId) ? legacyId : 0,
+                    configuration["Telegram:ApiPlatform"])
+            },
             GlobalProxy: ReadGlobalProxySettings(configuration),
             CloudMail: new CloudMailSettingsDto(configuration["CloudMail:BaseUrl"] ?? "", configuration["CloudMail:Domain"] ?? "", configuration["CloudMail:Token"] ?? ""),
             Ai: new AiSettingsDto(
                 configuration["AI:OpenAI:Endpoint"] ?? "",
                 configuration["AI:OpenAI:ApiKey"] ?? "",
                 configuration["AI:OpenAI:DefaultModel"] ?? "",
-                configuration.GetSection("AI:OpenAI:PresetModels").GetChildren().Select(x => x.Value).Where(x => !string.IsNullOrWhiteSpace(x)).Cast<string>().ToList(),
+                ReadAiPresetModels(configuration),
                 AiOpenAiSettingsSnapshot.NormalizeRetryCount(configuration.GetValue("AI:OpenAI:RetryCount", 2))),
             Batch: new BatchSettingsDto(
                 configuration.GetValue("Telegram:DefaultDelayMs", 2000),
@@ -2483,7 +2528,8 @@ public static class PanelAdminApiEndpoints
                 configuration.GetValue("BatchTasks:HistoryRetentionLimit", 0),
                 configuration.GetValue("Telegram:MaxRetries", 0) > 0,
                 configuration.GetValue("Telegram:MaxRetries", 3)),
-            Sync: new SyncSettingsDto(configuration.GetValue("Sync:AutoSyncEnabled", false), configuration.GetValue("Sync:IntervalHours", 6)),
+            Sync: new SyncSettingsDto(configuration.GetValue("Sync:AutoSyncEnabled", true), configuration.GetValue("Sync:IntervalHours", 6)),
+            AccountOnlineMode: AccountOnlineMode.Read(configuration),
             BotAutoSync: new BotAutoSyncSettingsDto(configuration.GetValue("Telegram:BotAutoSyncEnabled", false), configuration.GetValue("Telegram:BotAutoSyncIntervalSeconds", 2)),
             TelegramStatus: new TelegramStatusAutoRefreshSettingsDto(
                 configuration.GetValue("TelegramStatus:AutoRefreshTransientFailures", true),
@@ -2497,12 +2543,53 @@ public static class PanelAdminApiEndpoints
 
         return Task.FromResult<IResult>(Results.Ok(dto));
     }
-    private static IResult GetDeviceProfilesAsync(IConfiguration configuration) =>
-        Results.Ok(new
+    private static List<string> ReadAiPresetModels(IConfiguration configuration) =>
+        configuration.GetSection("AI:OpenAI:PresetModels").GetChildren()
+            .Select(x => x.Value).Where(value => !string.IsNullOrWhiteSpace(value)).Cast<string>().ToList();
+
+    private static IResult GetDeviceProfilesAsync(IConfiguration configuration, IWebHostEnvironment environment)
+    {
+        var pool = TelegramApiProfilePool.GetEnabledPoolProfiles(configuration);
+        var status = ReadTelegramApiRuntimeStatus(pool);
+        return Results.Ok(new
         {
-            items = TelegramDeviceProfileCatalog.ReadProfiles(configuration).Select(ToDto).ToList(),
-            defaultKey = TelegramDeviceProfileCatalog.ResolveDefaultKey(configuration)
+            localConfigPath = LocalConfigFile.ResolvePath(configuration, environment),
+            items = TelegramDeviceProfileCatalog.ReadProfiles(configuration).Select(profile => ToDto(profile) with
+            {
+                MatchingApis = MatchDeviceApis(pool, profile)
+            }).ToList(),
+            defaultKey = TelegramDeviceProfileCatalog.ResolveDefaultKey(configuration),
+            status.EffectiveApiId,
+            status.HasUsableApi
         });
+    }
+
+    internal static IReadOnlyList<TelegramApiSummaryDto> MatchDeviceApis(
+        IReadOnlyList<TelegramApiProfile> pool, TelegramDeviceProfileDefinition profile)
+    {
+        if (!TelegramDeviceProfileCatalog.HasConsistentSystem(profile))
+            return [];
+        return TelegramApiProfilePool.MatchPlatform(pool, profile.Family.ToLowerInvariant())
+            .Select(p => new TelegramApiSummaryDto(p.Name, p.ApiId.ToString(CultureInfo.InvariantCulture)))
+            .ToArray();
+    }
+
+    private static async Task<IResult> SaveDefaultDeviceProfileAsync(
+        DefaultDeviceProfileRequest request, IConfiguration configuration, IWebHostEnvironment environment,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(request.DefaultDeviceProfileKey)
+            || !TelegramDeviceProfileCatalog.TryNormalizeSelectableKey(configuration, request.DefaultDeviceProfileKey, out var key))
+            return Results.BadRequest(new OperationResultDto(false, "默认设备指纹不存在或已停用"));
+        key ??= TelegramDeviceProfileCatalog.DefaultProfileKey;
+        if (TelegramDeviceProfileCatalog.ResolveDefaultKey(configuration) == key)
+            return Results.Ok(new OperationResultDto(true, "当前已使用该默认设备指纹"));
+
+        await LocalConfigFile.UpdateSectionAsync(LocalConfigFile.ResolvePath(configuration, environment),
+            "Telegram", telegram => telegram["DefaultDeviceProfileKey"] = key, cancellationToken);
+        ReloadConfiguration(configuration);
+        return Results.Ok(new OperationResultDto(true, "默认设备指纹已保存，仅用于新账号"));
+    }
 
     private static async Task<IResult> GetVersionInfoAsync(AppSelfUpdateService selfUpdate, CancellationToken cancellationToken)
     {
@@ -2540,15 +2627,39 @@ public static class PanelAdminApiEndpoints
         return Results.Ok(new UpdateModeResultDto(true, mode, "更新方式已保存，重启面板后生效"));
     }
 
-    private static async Task<IResult> SaveTelegramApiSettingsAsync(
+    internal static async Task<IResult> SaveTelegramApiSettingsAsync(
         TelegramApiSettingsDto request,
         IConfiguration configuration,
         IWebHostEnvironment environment,
-        ITelegramClientPool telegramClientPool,
         CancellationToken cancellationToken)
     {
+        var officialProfiles = ReadOfficialApiProfiles(configuration);
+        var changes = new Dictionary<string, OfficialApiProfileDto>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in request.OfficialApiProfiles ?? [])
+        {
+            if (item == null || !officialProfiles.Any(p => string.Equals(p.Key, item.Key, StringComparison.OrdinalIgnoreCase))
+                || !changes.TryAdd(item.Key, item))
+                return Results.BadRequest(new OperationResultDto(false, "内置官方 API 的标识无效或重复"));
+        }
+
+        var officialOptions = new JsonObject();
+        var anyEnabled = false;
+        foreach (var profile in officialProfiles)
+        {
+            var change = changes.GetValueOrDefault(profile.Key);
+            var enabled = request.OfficialApiProfiles == null
+                ? request.OfficialApiEnabled ?? profile.Enabled
+                : change?.Enabled ?? profile.Enabled;
+            anyEnabled |= enabled;
+            officialOptions[profile.Key] = new JsonObject
+            {
+                ["Enabled"] = enabled,
+                ["Weight"] = Math.Clamp(change?.Weight ?? profile.Weight, 1, 1000)
+            };
+        }
+
         var requestedProfiles = request.Profiles ?? ReadTelegramApiProfiles(configuration);
-        var profiles = NormalizeTelegramApiProfiles(requestedProfiles, out var profileError);
+        var profiles = NormalizeTelegramApiProfiles(configuration, requestedProfiles, out var profileError);
         if (profileError != null)
             return Results.BadRequest(new OperationResultDto(false, profileError));
 
@@ -2559,24 +2670,17 @@ public static class PanelAdminApiEndpoints
                 return Results.BadRequest(new OperationResultDto(false, "旧版单 API ID 格式错误"));
             if (!TelegramApiConfigValidator.TryNormalizeApiHash(defaultApiHashText, out var apiHash, out var reason))
                 return Results.BadRequest(new OperationResultDto(false, $"旧版单 API Hash 无效：{reason}"));
-            request = request with { ApiId = apiId.ToString(CultureInfo.InvariantCulture), ApiHash = apiHash };
-        }
-        var root = await LoadLocalConfigRootAsync(LocalConfigFile.ResolvePath(configuration, environment));
-        var telegram = EnsureObject(root, "Telegram");
-        if (hasDefaultApi)
-        {
-            telegram["ApiId"] = int.Parse(request.ApiId, CultureInfo.InvariantCulture);
-            telegram["ApiHash"] = request.ApiHash;
-        }
-        else
-        {
-            telegram["ApiId"] = 0;
-            telegram["ApiHash"] = string.Empty;
+            var platform = request.ApiPlatform == null
+                ? TelegramApiProfilePool.FindPlatform(configuration, apiId, apiHash)
+                : TelegramApiPlatform.Normalize(apiId, request.ApiPlatform);
+            if (!TelegramApiPlatform.IsSelectable(platform))
+                return Results.BadRequest(new OperationResultDto(false, "旧版单 API 的申请平台无效"));
+            if (profiles.Any(p => p.ApiId == apiId && p.Platform != platform))
+                return Results.BadRequest(new OperationResultDto(false, "旧版单 API 和 API 池中同一 API 的申请平台不一致"));
+            request = request with { ApiId = apiId.ToString(CultureInfo.InvariantCulture), ApiHash = apiHash, ApiPlatform = platform };
         }
         if (!TelegramDeviceProfileCatalog.TryNormalizeSelectableKey(configuration, request.DefaultDeviceProfileKey, out var selectedDeviceProfileKey))
             return Results.BadRequest(new OperationResultDto(false, "默认设备指纹不存在或已停用"));
-        telegram["DefaultDeviceProfileKey"] = selectedDeviceProfileKey ?? TelegramDeviceProfileCatalog.DefaultProfileKey;
-        telegram["OfficialApiEnabled"] = request.OfficialApiEnabled;
         var normalizedProfiles = new JsonArray();
         foreach (var profile in profiles)
         {
@@ -2585,16 +2689,49 @@ public static class PanelAdminApiEndpoints
                 ["Name"] = profile.Name,
                 ["ApiId"] = profile.ApiId,
                 ["ApiHash"] = profile.ApiHash,
+                ["Platform"] = profile.Platform,
                 ["Enabled"] = profile.Enabled,
                 ["Weight"] = profile.Weight,
                 ["Notes"] = profile.Notes
             });
         }
-        telegram["ApiProfiles"] = normalizedProfiles;
-        await SaveLocalRootAsync(configuration, environment, root, cancellationToken);
-        await telegramClientPool.RemoveAllClientsAsync();
-        return Results.Ok(new OperationResultDto(true, "API 配置已保存，Telegram 客户端缓存已清理"));
+        await LocalConfigFile.UpdateSectionAsync(LocalConfigFile.ResolvePath(configuration, environment), "Telegram", telegram =>
+        {
+            if (request.ApiId != null || request.ApiHash != null)
+            {
+                telegram["ApiId"] = hasDefaultApi ? int.Parse(request.ApiId!, CultureInfo.InvariantCulture) : 0;
+                telegram["ApiHash"] = hasDefaultApi ? request.ApiHash : string.Empty;
+                if (hasDefaultApi)
+                    telegram["ApiPlatform"] = request.ApiPlatform;
+                else
+                    telegram.Remove("ApiPlatform");
+            }
+            if (selectedDeviceProfileKey != null)
+                telegram["DefaultDeviceProfileKey"] = selectedDeviceProfileKey;
+            if (request.OfficialApiProfiles != null || request.OfficialApiEnabled != null)
+            {
+                telegram["OfficialApiEnabled"] = anyEnabled;
+                telegram["OfficialApiProfiles"] = officialOptions;
+            }
+            if (request.Profiles != null)
+                telegram["ApiProfiles"] = normalizedProfiles;
+        }, cancellationToken);
+        ReloadConfiguration(configuration);
+        var saved = ReadOfficialApiProfiles(configuration);
+        return Results.Ok(new
+        {
+            success = true,
+            message = "API 配置已保存，仅用于新账号",
+            officialApiEnabled = saved.Any(p => p.Enabled),
+            officialApiProfiles = saved
+        });
     }
+
+    internal static IReadOnlyList<OfficialApiProfileDto> ReadOfficialApiProfiles(IConfiguration configuration) =>
+        TelegramApiProfilePool.ReadOfficialProfiles(configuration)
+            .Select(p => new OfficialApiProfileDto(p.Platform, p.Enabled, p.Weight, p.Name,
+                p.ApiId.ToString(CultureInfo.InvariantCulture), p.Platform))
+            .ToArray();
 
     internal static (bool HasDefaultApi, string ApiId, string ApiHash) NormalizeTelegramApiDefaultInput(string? apiId, string? apiHash)
     {
@@ -2606,7 +2743,7 @@ public static class PanelAdminApiEndpoints
         return (!string.IsNullOrWhiteSpace(apiIdText) || !string.IsNullOrWhiteSpace(apiHashText), apiIdText, apiHashText);
     }
 
-    private static IReadOnlyList<TelegramApiProfileDto> ReadTelegramApiProfiles(IConfiguration configuration) =>
+    internal static IReadOnlyList<TelegramApiProfileDto> ReadTelegramApiProfiles(IConfiguration configuration) =>
         TelegramApiProfilePool.ReadConfiguredProfiles(configuration)
             .Select(profile => new TelegramApiProfileDto(
                 profile.Name,
@@ -2614,7 +2751,7 @@ public static class PanelAdminApiEndpoints
                 profile.ApiHash,
                 profile.Enabled,
                 profile.Weight,
-                profile.Notes))
+                profile.Notes) { Platform = profile.Platform })
             .ToList();
 
     internal sealed record TelegramApiRuntimeStatus(
@@ -2623,34 +2760,22 @@ public static class PanelAdminApiEndpoints
         string EffectiveApiName,
         bool HasUsableApi);
 
-    internal static TelegramApiRuntimeStatus ReadTelegramApiRuntimeStatus(IConfiguration configuration)
+    internal static TelegramApiRuntimeStatus ReadTelegramApiRuntimeStatus(IConfiguration configuration) =>
+        ReadTelegramApiRuntimeStatus(TelegramApiProfilePool.GetEnabledPoolProfiles(configuration));
+
+    private static TelegramApiRuntimeStatus ReadTelegramApiRuntimeStatus(IReadOnlyList<TelegramApiProfile> profiles)
     {
-        var profiles = TelegramApiProfilePool.GetEnabledPoolProfiles(configuration);
         if (profiles.Count > 0)
         {
             var profile = profiles[0];
-            var isOfficialAndroid = profile.ApiId == TelegramApiProfilePool.OfficialAndroidApiId
-                && string.Equals(profile.ApiHash, TelegramApiProfilePool.OfficialAndroidApiHash, StringComparison.OrdinalIgnoreCase);
             return new TelegramApiRuntimeStatus(
                 profile.ApiId.ToString(CultureInfo.InvariantCulture),
-                isOfficialAndroid ? "built_in_official" : "api_profile",
+                profile.BuiltIn ? "built_in_official" : "api_profile",
                 profile.Name,
                 true);
         }
 
-        if (TelegramApiProfilePool.TryGetGlobalFallback(configuration, out var credentials))
-        {
-            var isOfficialAndroid = credentials.ApiId == TelegramApiProfilePool.OfficialAndroidApiId
-                && string.Equals(credentials.ApiHash, TelegramApiProfilePool.OfficialAndroidApiHash, StringComparison.OrdinalIgnoreCase);
-            return new TelegramApiRuntimeStatus(
-                credentials.ApiId.ToString(CultureInfo.InvariantCulture),
-                isOfficialAndroid ? "built_in_official" : "custom_default",
-                credentials.ProfileName ?? (isOfficialAndroid ? TelegramApiProfilePool.OfficialAndroidApiName : "旧版单 API"),
-                true);
-        }
-
-        var configuredApiId = ReadConfiguredTelegramApiId(configuration);
-        return new TelegramApiRuntimeStatus(configuredApiId, "invalid", "不可用", false);
+        return new TelegramApiRuntimeStatus(string.Empty, "invalid", "不可用", false);
     }
 
     private static string ReadConfiguredTelegramApiId(IConfiguration configuration)
@@ -2663,6 +2788,7 @@ public static class PanelAdminApiEndpoints
         configuration["Telegram:ApiHash"] ?? string.Empty;
 
     private static IReadOnlyList<TelegramApiProfile> NormalizeTelegramApiProfiles(
+        IConfiguration configuration,
         IReadOnlyList<TelegramApiProfileDto>? profiles,
         out string? error)
     {
@@ -2672,6 +2798,7 @@ public static class PanelAdminApiEndpoints
             return normalized;
 
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var platforms = new Dictionary<int, string>();
         for (var i = 0; i < profiles.Count; i++)
         {
             var profile = profiles[i];
@@ -2696,13 +2823,28 @@ public static class PanelAdminApiEndpoints
                 return Array.Empty<TelegramApiProfile>();
             }
 
+            // 旧版请求省略平台时沿用同一凭据的记录，明确选择“待补选”则暂停分配。
+            var platform = profile.Platform == null
+                ? TelegramApiProfilePool.FindPlatform(configuration, apiId, apiHash)
+                : TelegramApiPlatform.Normalize(apiId, profile.Platform);
+            if (!TelegramApiPlatform.IsSelectable(platform))
+            {
+                error = $"API 配置 {name} 的申请平台无效";
+                return Array.Empty<TelegramApiProfile>();
+            }
+            if (platforms.TryGetValue(apiId, out var existingPlatform) && existingPlatform != platform)
+            {
+                error = $"同一 API {apiId} 的申请平台不一致，请核对重复配置";
+                return Array.Empty<TelegramApiProfile>();
+            }
+            platforms[apiId] = platform;
             normalized.Add(new TelegramApiProfile(
                 name,
                 apiId,
                 apiHash,
                 profile.Enabled,
                 Math.Clamp(profile.Weight <= 0 ? 1 : profile.Weight, 1, 1000),
-                string.IsNullOrWhiteSpace(profile.Notes) ? null : profile.Notes.Trim()));
+                string.IsNullOrWhiteSpace(profile.Notes) ? null : profile.Notes.Trim()) { Platform = platform });
         }
 
         return normalized;
@@ -3097,12 +3239,28 @@ public static class PanelAdminApiEndpoints
     {
         if (request.AutoSyncEnabled && (request.IntervalHours < 1 || request.IntervalHours > 24))
             return Results.BadRequest(new OperationResultDto(false, "同步间隔范围应为 1-24 小时"));
-        var root = await LoadLocalConfigRootAsync(LocalConfigFile.ResolvePath(configuration, environment));
-        var sync = EnsureObject(root, "Sync");
-        sync["AutoSyncEnabled"] = request.AutoSyncEnabled;
-        sync["IntervalHours"] = request.IntervalHours;
-        await SaveLocalRootAsync(configuration, environment, root, cancellationToken);
+        var path = LocalConfigFile.ResolvePath(configuration, environment);
+        await LocalConfigFile.UpdateSectionAsync(path, "Sync", sync =>
+        {
+            sync["AutoSyncEnabled"] = request.AutoSyncEnabled;
+            sync["IntervalHours"] = request.IntervalHours;
+        }, cancellationToken);
+        ReloadConfiguration(configuration);
         return Results.Ok(new OperationResultDto(true, "同步设置已保存"));
+    }
+
+    private static async Task<IResult> SaveAccountOnlineModeAsync(
+        AccountOnlineModeRequest request, IConfiguration configuration,
+        IWebHostEnvironment environment, CancellationToken cancellationToken)
+    {
+        if (request.Mode is not (AccountOnlineMode.OnDemand or AccountOnlineMode.Resident))
+            return Results.BadRequest(new OperationResultDto(false, "请选择按需或常驻在线"));
+
+        var path = LocalConfigFile.ResolvePath(configuration, environment);
+        await LocalConfigFile.UpdateSectionAsync(path, "Telegram",
+            telegram => telegram["AccountOnlineMode"] = request.Mode, cancellationToken);
+        ReloadConfiguration(configuration);
+        return Results.Ok(new OperationResultDto(true, "账号在线模式已保存"));
     }
 
     private static async Task<IResult> StartSyncNowAsync(DataSyncService dataSync, CancellationToken cancellationToken)
@@ -3134,14 +3292,16 @@ public static class PanelAdminApiEndpoints
         if (request.DelayMs < 0 || request.DelayMs > 60000)
             return Results.BadRequest(new OperationResultDto(false, "账号间延迟范围应为 0-60000ms"));
 
-        var root = await LoadLocalConfigRootAsync(LocalConfigFile.ResolvePath(configuration, environment));
-        var status = EnsureObject(root, "TelegramStatus");
-        status["AutoRefreshTransientFailures"] = request.Enabled;
-        status["AutoRefreshIntervalMinutes"] = request.IntervalMinutes;
-        status["AutoRefreshBatchSize"] = request.BatchSize;
-        status["AutoRefreshMinAgeMinutes"] = request.MinAgeMinutes;
-        status["AutoRefreshDelayMs"] = request.DelayMs;
-        await SaveLocalRootAsync(configuration, environment, root, cancellationToken);
+        var path = LocalConfigFile.ResolvePath(configuration, environment);
+        await LocalConfigFile.UpdateSectionAsync(path, "TelegramStatus", status =>
+        {
+            status["AutoRefreshTransientFailures"] = request.Enabled;
+            status["AutoRefreshIntervalMinutes"] = request.IntervalMinutes;
+            status["AutoRefreshBatchSize"] = request.BatchSize;
+            status["AutoRefreshMinAgeMinutes"] = request.MinAgeMinutes;
+            status["AutoRefreshDelayMs"] = request.DelayMs;
+        }, cancellationToken);
+        ReloadConfiguration(configuration);
         return Results.Ok(new OperationResultDto(true, "账号状态自动刷新设置已保存"));
     }
 
@@ -3246,6 +3406,34 @@ public static class PanelAdminApiEndpoints
         return Results.Ok(new OperationResultDto(ok, ok ? "校验通过" : "后台密码错误"));
     }
 
+    // 绑定抽屉需跨页勾选。一次读取当前范围的必要字段，避免逐页拉取简介和成员集合。
+    internal static async Task<IResult> GetChatAssignmentOptionsAsync(
+        string kind, int? accountId, AppDbContext db, CancellationToken cancellationToken)
+    {
+        if (kind == "channel")
+        {
+            var channels = db.Channels.AsNoTracking().Where(c => c.IsBroadcast);
+            channels = accountId is > 0
+                ? channels.Where(c => c.AccountChannels.Any(m => m.AccountId == accountId))
+                : channels.Where(c => c.CreatorAccountId != null || c.AccountChannels.Any());
+            return Results.Ok(await channels.OrderByDescending(c => c.SyncedAt).ThenByDescending(c => c.Id)
+                .Select(c => new ChatAssignmentOptionDto(c.Id, c.Title, c.Username, c.SyncedAt,
+                    c.CreatorAccountId, c.CreatorAccount != null ? c.CreatorAccount.Phone : null,
+                    c.GroupId, c.Group != null ? c.Group.Name : null)).ToListAsync(cancellationToken));
+        }
+        if (kind != "group")
+            return Results.BadRequest(new OperationResultDto(false, "请选择频道或群组"));
+
+        var groups = db.Groups.AsNoTracking();
+        groups = accountId is > 0
+            ? groups.Where(g => g.AccountGroups.Any(m => m.AccountId == accountId))
+            : groups.Where(g => g.CreatorAccountId != null || g.AccountGroups.Any());
+        return Results.Ok(await groups.OrderByDescending(g => g.SyncedAt).ThenByDescending(g => g.Id)
+            .Select(g => new ChatAssignmentOptionDto(g.Id, g.Title, g.Username, g.SyncedAt,
+                g.CreatorAccountId, g.CreatorAccount != null ? g.CreatorAccount.Phone : null,
+                g.CategoryId, g.Category != null ? g.Category.Name : null)).ToListAsync(cancellationToken));
+    }
+
     private static async Task<IResult> GetChannelsPageAsync(
         int? page,
         int? pageSize,
@@ -3313,9 +3501,76 @@ public static class PanelAdminApiEndpoints
         return Results.Ok(ToDetailDto(channel, memberships));
     }
 
+    private static async ValueTask<object?> HandleChatOperationAsync(
+        EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+    {
+        var http = context.HttpContext;
+        try
+        {
+            return await next(context);
+        }
+        catch (Exception ex) when (!http.RequestAborted.IsCancellationRequested)
+        {
+            var kind = http.Request.Path.StartsWithSegments("/api/panel/groups") ? "群组" : "频道";
+            if (ex.GetBaseException() is TL.RpcException rpc && rpc.Message.StartsWith("FLOOD_WAIT", StringComparison.Ordinal))
+            {
+                var seconds = TelegramRpcErrorTranslator.FloodWaitSeconds(rpc);
+                if (seconds > 0) http.Response.Headers.RetryAfter = seconds.ToString(CultureInfo.InvariantCulture);
+                var reason = ex is ChannelAccessException ? ex.Message : TelegramRpcErrorTranslator.FloodWaitMessage($"操作{kind}", rpc);
+                http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(PanelAdminApiEndpoints))
+                    .LogWarning(ex, "{Kind}操作限流 {Path} {Reason}，请求编号 {TraceId}", kind, http.Request.Path, reason, http.TraceIdentifier);
+                return Results.Json(new OperationResultDto(false, reason), statusCode: StatusCodes.Status429TooManyRequests);
+            }
+
+            var (status, message) = ex switch
+            {
+                Microsoft.AspNetCore.Http.BadHttpRequestException badRequest => (badRequest.StatusCode, $"{kind}请求无效，请检查提交内容和文件大小"),
+                JsonException or InvalidDataException => (400, $"{kind}请求格式错误，请检查提交内容"),
+                DbUpdateException => (409, $"本地保存失败，请先同步{kind}核对 Telegram 上的实际结果"),
+                TimeoutException or OperationCanceledException or { InnerException: TimeoutException } => (504, $"Telegram 请求超时，请检查代理并同步{kind}核对结果"),
+                TL.RpcException or InvalidOperationException when ChatOperationMessage(ex, kind) is { } reason => (400, reason),
+                HttpRequestException or System.Net.Sockets.SocketException or IOException or WTelegram.WTException
+                    or { InnerException: System.Net.Sockets.SocketException or IOException } => (502, "Telegram 通信失败，请检查账号连接和代理"),
+                _ => (500, $"{kind}操作异常，请查看服务日志，请求编号 {http.TraceIdentifier}")
+            };
+            var logger = http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(PanelAdminApiEndpoints));
+            logger.Log(status >= 500 ? LogLevel.Error : LogLevel.Warning, ex,
+                "{Kind}操作失败 {Method} {Path}，请求编号 {TraceId}", kind, http.Request.Method, http.Request.Path, http.TraceIdentifier);
+            return Results.Json(new OperationResultDto(false, message), statusCode: status);
+        }
+    }
+
+    private static string? ChatOperationMessage(Exception ex, string kind)
+    {
+        // 只返回可展示的摘要，避免将会话路径、代理或 Bot 请求详情带到页面。
+        var message = ex.Message;
+        if (message == "USERNAME_OCCUPIED") return "公开用户名已被占用，请换一个用户名";
+        if (message == "USERNAME_INVALID") return "公开用户名格式无效，请检查长度和字符";
+        if (message is "CHANNEL_PRIVATE" or "CHANNEL_INVALID" || message.Contains("chat not found", StringComparison.OrdinalIgnoreCase))
+            return $"执行账号无法访问该{kind}，请同步{kind}并检查账号是否仍是成员";
+        if (message.Contains("not enough rights", StringComparison.OrdinalIgnoreCase))
+            return "机器人权限不足，请检查频道管理员权限";
+        if (ex is ChannelAccessException
+            || message.StartsWith("公开用户名不可用", StringComparison.Ordinal)
+            || message.StartsWith("不支持的图片格式", StringComparison.Ordinal)
+            || message.StartsWith("暂不支持 TIFF/BigTIFF", StringComparison.Ordinal)
+            || message is "该机器人已停用" or "无法导出邀请链接（可能无权限）")
+            return message;
+
+        var (summary, _) = AccountTelegramToolsService.MapTelegramException(ex);
+        if (summary != "连接失败")
+            return summary;
+        if (ex is TL.RpcException && Regex.IsMatch(message, "^[A-Z0-9_]+$"))
+            return $"Telegram 拒绝了{kind}操作（{message}）";
+        if (message.StartsWith("Bot API 调用失败", StringComparison.Ordinal))
+            return "机器人操作失败，请检查机器人是否仍在频道内并拥有所需权限";
+        return null;
+    }
+
     private static async Task<IResult> GetChannelAdminsAsync(
         int id,
         ChannelManagementService channelManagement,
+        PanelAvatarService avatars,
         IChannelService channelService)
     {
         var channel = await channelManagement.GetChannelAsync(id);
@@ -3327,6 +3582,7 @@ public static class PanelAdminApiEndpoints
             return Results.BadRequest(new OperationResultDto(false, "该频道暂无可用执行账号（请先同步频道关联账号，或确保至少有一个账号是管理员）"));
 
         var admins = await channelService.GetAdminsAsync(accountId.Value, channel.TelegramId);
+        avatars.RememberAdmins("channel", id, accountId.Value, admins);
         return Results.Ok(admins.Select(ToDto).ToList());
     }
 
@@ -3346,6 +3602,7 @@ public static class PanelAdminApiEndpoints
     private static async Task<IResult> GetGroupAdminsAsync(
         int id,
         GroupManagementService groupManagement,
+        PanelAvatarService avatars,
         IGroupService groupService)
     {
         var group = await groupManagement.GetGroupAsync(id);
@@ -3357,6 +3614,7 @@ public static class PanelAdminApiEndpoints
             return Results.BadRequest(new OperationResultDto(false, "该群组暂无可用执行账号（请先同步群组关联账号，或确保至少有一个账号是管理员）"));
 
         var admins = await groupService.GetAdminsAsync(accountId.Value, group.TelegramId);
+        avatars.RememberAdmins("group", id, accountId.Value, admins);
         return Results.Ok(admins.Select(ToDto).ToList());
     }
 
@@ -3480,7 +3738,7 @@ public static class PanelAdminApiEndpoints
         if (request.IsPublic && string.IsNullOrWhiteSpace(request.Username))
             return Results.BadRequest(new OperationResultDto(false, "公开频道需要设置用户名"));
 
-        var account = await accountManagement.GetAccountAsync(request.AccountId);
+        var account = await accountManagement.GetForOperationAsync(request.AccountId);
         if (account == null)
             return Results.NotFound(new OperationResultDto(false, "账号不存在"));
 
@@ -3594,7 +3852,7 @@ public static class PanelAdminApiEndpoints
         if (request.IsPublic && string.IsNullOrWhiteSpace(request.Username))
             return Results.BadRequest(new OperationResultDto(false, "公开群组需要设置用户名"));
 
-        var account = await accountManagement.GetAccountAsync(request.AccountId);
+        var account = await accountManagement.GetForOperationAsync(request.AccountId);
         if (account == null)
             return Results.NotFound(new OperationResultDto(false, "账号不存在"));
 
@@ -3688,33 +3946,108 @@ public static class PanelAdminApiEndpoints
         var title = (request.Title ?? string.Empty).Trim();
         if (string.IsNullOrWhiteSpace(title))
             return Results.BadRequest(new OperationResultDto(false, "频道名称不能为空"));
+        var username = request.IsPublic ? NormalizeUsername(request.Username) : null;
+        if (request.IsPublic && username == null)
+            return Results.BadRequest(new OperationResultDto(false, "公开频道需要设置用户名"));
         if (request.CategoryId is > 0 && await channelGroupManagement.GetGroupAsync(request.CategoryId.Value) == null)
             return Results.BadRequest(new OperationResultDto(false, "所选频道分组不存在，请刷新页面后重试"));
 
-        var accountId = await channelManagement.ResolveExecuteAccountIdAsync(channel);
-        if (accountId is not > 0)
-            return Results.BadRequest(new OperationResultDto(false, "该频道暂无可用执行账号"));
-
-        var about = NormalizeNullable(request.About);
-        await channelService.UpdateChannelInfoAsync(accountId.Value, channel.TelegramId, title, about);
-        await channelService.SetChannelVisibilityAsync(accountId.Value, channel.TelegramId, request.IsPublic, request.IsPublic ? NormalizeUsername(request.Username) : null);
-        if (request.ForwardingAllowed.HasValue)
-            await channelService.SetForwardingAllowedAsync(accountId.Value, channel.TelegramId, request.ForwardingAllowed.Value);
-        if (request.Photo != null && request.Photo.Length > 0)
+        var about = request.About == null ? channel.About : NormalizeNullable(request.About);
+        var infoChanged = title != channel.Title || about != channel.About;
+        var visibilityChanged = !string.Equals(username, NormalizeUsername(channel.Username), StringComparison.OrdinalIgnoreCase);
+        if (infoChanged || visibilityChanged || request.ForwardingAllowed.HasValue || request.Photo is { Length: > 0 })
         {
-            await using var stream = request.Photo.OpenReadStream();
-            await channelService.SetChannelPhotoAsync(accountId.Value, channel.TelegramId, stream, request.Photo.FileName, httpRequest.HttpContext.RequestAborted);
+            var accountId = await channelManagement.ResolveExecuteAccountIdAsync(channel);
+            if (accountId is not > 0)
+                return Results.BadRequest(new OperationResultDto(false, "该频道暂无可用执行账号"));
+
+            if (infoChanged)
+                await channelService.UpdateChannelInfoAsync(accountId.Value, channel.TelegramId,
+                    title != channel.Title ? title : null, about != channel.About ? about ?? string.Empty : null);
+            if (visibilityChanged && !await channelService.SetChannelVisibilityAsync(accountId.Value, channel.TelegramId, request.IsPublic, username))
+                return Results.BadRequest(new OperationResultDto(false, "执行账号找不到该频道，请同步频道后核对公开状态"));
+            if (request.ForwardingAllowed.HasValue)
+                await channelService.SetForwardingAllowedAsync(accountId.Value, channel.TelegramId, request.ForwardingAllowed.Value);
+            if (request.Photo is { Length: > 0 })
+            {
+                await using var stream = request.Photo.OpenReadStream();
+                await channelService.SetChannelPhotoAsync(accountId.Value, channel.TelegramId, stream, request.Photo.FileName, httpRequest.HttpContext.RequestAborted);
+            }
         }
 
         channel.Title = title;
         channel.About = about;
-        channel.Username = request.IsPublic ? NormalizeUsername(request.Username) : null;
+        channel.Username = username;
         channel.GroupId = request.CategoryId is > 0 ? request.CategoryId : null;
-        await channelManagement.UpdateChannelAsync(channel);
+        await channelManagement.SaveProfileChangesAsync(channel);
         return Results.Ok(ToDto(channel));
     }
 
-    private static async Task<IResult> UpdateGroupAsync(
+    private static async Task<IResult> PatchChannelProfileAsync(
+        int id,
+        ChannelProfilePatchDto request,
+        ChannelManagementService channels,
+        IChannelService telegram,
+        AppDbContext db,
+        ImageAssetStorageService assets,
+        CancellationToken cancellationToken)
+    {
+        var channel = await db.Channels.FirstOrDefaultAsync(c => c.Id == id, cancellationToken);
+        if (channel == null || !channel.IsBroadcast)
+            return Results.NotFound(new OperationResultDto(false, "频道不存在"));
+        var account = await channels.ResolveExecuteAccountIdAsync(channel);
+        if (account is not > 0)
+            return Results.BadRequest(new OperationResultDto(false, "该频道暂无可用执行账号"));
+
+        var value = request.Value?.Trim();
+        switch (request.Operation)
+        {
+            case "username":
+            case "private":
+                var publish = request.Operation == "username";
+                var username = publish ? NormalizeUsername(value) : null;
+                if (publish && (username == null || !Regex.IsMatch(username, "^[a-zA-Z][a-zA-Z0-9_]{3,30}[a-zA-Z0-9]$")))
+                    return Results.BadRequest(new OperationResultDto(false, "请填写 5–32 位有效用户名"));
+                var original = NormalizeUsername(request.Original);
+                if (!string.Equals(original, NormalizeUsername(channel.Username), StringComparison.OrdinalIgnoreCase))
+                    return Results.Conflict(new OperationResultDto(false, "频道公开链接已变化，请刷新后重新预览"));
+                if (!await telegram.SetChannelVisibilityAsync(account.Value, channel.TelegramId, publish, username, original ?? string.Empty))
+                    return Results.BadRequest(new OperationResultDto(false, "未能修改公开状态，请同步频道后核对"));
+                channel.Username = username;
+                break;
+            case "title":
+            case "about":
+                var title = request.Operation == "title";
+                if (string.IsNullOrEmpty(value))
+                    return Results.BadRequest(new OperationResultDto(false, "频道标题或简介不能为空"));
+                if ((title ? channel.Title : channel.About) != request.Original)
+                    return Results.Conflict(new OperationResultDto(false, "频道资料已变化，请刷新后重新预览"));
+                await telegram.UpdateChannelInfoAsync(account.Value, channel.TelegramId, title ? value : null, title ? null : value);
+                if (title) channel.Title = value;
+                else channel.About = value;
+                break;
+            case "avatar":
+                var image = await db.DataDictionaryItems.AsNoTracking()
+                    .Where(item => item.Id == request.ItemId && item.DataDictionaryId == request.DictionaryId
+                        && item.IsEnabled && item.Dictionary.IsEnabled && item.Dictionary.Type == DataDictionaryTypes.Image)
+                    .Select(item => new { item.AssetPath, item.FileName })
+                    .FirstOrDefaultAsync(cancellationToken);
+                if (string.IsNullOrWhiteSpace(image?.AssetPath))
+                    return Results.BadRequest(new OperationResultDto(false, "图片字典已停用或预览的图片已失效，请重新分配"));
+                await using (var stream = await assets.OpenReadAsync(image.AssetPath, cancellationToken))
+                {
+                    await telegram.SetChannelPhotoAsync(account.Value, channel.TelegramId, stream, image.FileName ?? "avatar.jpg", cancellationToken);
+                }
+                break;
+            default:
+                return Results.BadRequest(new OperationResultDto(false, "不支持的频道资料操作"));
+        }
+
+        await channels.SaveProfileChangesAsync(channel);
+        return Results.Ok(new OperationResultDto(true, "已保存"));
+    }
+
+    internal static async Task<IResult> UpdateGroupAsync(
         int id,
         HttpRequest httpRequest,
         IGroupService groupService,
@@ -3729,27 +4062,38 @@ public static class PanelAdminApiEndpoints
         var title = (request.Title ?? string.Empty).Trim();
         if (string.IsNullOrWhiteSpace(title))
             return Results.BadRequest(new OperationResultDto(false, "群组名称不能为空"));
+        var username = request.IsPublic ? NormalizeUsername(request.Username) : null;
+        if (request.IsPublic && username == null)
+            return Results.BadRequest(new OperationResultDto(false, "公开群组需要设置用户名"));
         if (request.CategoryId is > 0 && await categoryManagement.GetCategoryAsync(request.CategoryId.Value) == null)
             return Results.BadRequest(new OperationResultDto(false, "所选群组分类不存在，请刷新页面后重试"));
 
-        var accountId = await groupManagement.ResolveExecuteAccountIdAsync(group);
-        if (accountId is not > 0)
-            return Results.BadRequest(new OperationResultDto(false, "该群组暂无可用执行账号"));
-
-        var about = NormalizeNullable(request.About);
-        await groupService.UpdateGroupInfoAsync(accountId.Value, group.TelegramId, title, about);
-        await groupService.SetGroupVisibilityAsync(accountId.Value, group.TelegramId, request.IsPublic, request.IsPublic ? NormalizeUsername(request.Username) : null);
-        if (request.Photo != null && request.Photo.Length > 0)
+        var about = request.About == null ? group.About : NormalizeNullable(request.About);
+        var infoChanged = title != group.Title || about != group.About;
+        var visibilityChanged = !string.Equals(username, NormalizeUsername(group.Username), StringComparison.OrdinalIgnoreCase);
+        if (infoChanged || visibilityChanged || request.Photo is { Length: > 0 })
         {
-            await using var stream = request.Photo.OpenReadStream();
-            await groupService.SetGroupPhotoAsync(accountId.Value, group.TelegramId, stream, request.Photo.FileName, httpRequest.HttpContext.RequestAborted);
+            var accountId = await groupManagement.ResolveExecuteAccountIdAsync(group);
+            if (accountId is not > 0)
+                return Results.BadRequest(new OperationResultDto(false, "该群组暂无可用执行账号"));
+
+            if (infoChanged)
+                await groupService.UpdateGroupInfoAsync(accountId.Value, group.TelegramId,
+                    title != group.Title ? title : null, about != group.About ? about ?? string.Empty : null);
+            if (visibilityChanged && !await groupService.SetGroupVisibilityAsync(accountId.Value, group.TelegramId, request.IsPublic, username))
+                return Results.BadRequest(new OperationResultDto(false, "未能修改公开状态，请同步群组后核对"));
+            if (request.Photo is { Length: > 0 })
+            {
+                await using var stream = request.Photo.OpenReadStream();
+                await groupService.SetGroupPhotoAsync(accountId.Value, group.TelegramId, stream, request.Photo.FileName, httpRequest.HttpContext.RequestAborted);
+            }
         }
 
         group.Title = title;
         group.About = about;
-        group.Username = request.IsPublic ? NormalizeUsername(request.Username) : null;
+        group.Username = username;
         group.CategoryId = request.CategoryId is > 0 ? request.CategoryId : null;
-        await groupManagement.UpdateGroupAsync(group);
+        await groupManagement.SaveProfileChangesAsync(group);
         return Results.Ok(ToDto(group));
     }
 
@@ -3871,96 +4215,88 @@ public static class PanelAdminApiEndpoints
         return Results.Ok(new OperationResultDto(true, $"群组已删除：{ids.Count} 个"));
     }
 
-    private static async Task<IResult> BatchInviteChannelsAsync(
-        ChannelUserBatchRequestDto request,
-        ChannelManagementService channelManagement,
-        AccountManagementService accountManagement,
-        BatchTaskManagementService taskManagement)
+    private static Task<IResult> BatchInviteChannelsAsync(ChannelUserBatchRequestDto request, AppDbContext db,
+        AccountManagementService accounts, BatchTaskManagementService tasks, CancellationToken cancellationToken) =>
+        CreateChatInviteTaskAsync(request, db, accounts, tasks, groups: false, cancellationToken);
+
+    private static Task<IResult> BatchInviteGroupsAsync(ChannelUserBatchRequestDto request, AppDbContext db,
+        AccountManagementService accounts, BatchTaskManagementService tasks, CancellationToken cancellationToken) =>
+        CreateChatInviteTaskAsync(request, db, accounts, tasks, groups: true, cancellationToken);
+
+    private static async Task<IResult> CreateChatInviteTaskAsync(ChannelUserBatchRequestDto request, AppDbContext db,
+        AccountManagementService accounts, BatchTaskManagementService tasks, bool groups, CancellationToken cancellationToken)
     {
+        var kind = groups ? "群组" : "频道";
         var ids = NormalizeIds(request.Ids);
         var usernames = NormalizeUsernames(request.Usernames);
         if (ids.Count == 0)
-            return Results.BadRequest(new OperationResultDto(false, "请先选择频道"));
+            return Results.BadRequest(new OperationResultDto(false, $"请先选择{kind}"));
         if (usernames.Count == 0)
             return Results.BadRequest(new OperationResultDto(false, "请填写用户名"));
 
-        var targets = new List<ChatInviteTargetItem>();
-        foreach (var id in ids)
-        {
-            var channel = await channelManagement.GetChannelAsync(id);
-            if (channel != null)
-            {
-                targets.Add(new ChatInviteTargetItem
-                {
-                    Id = channel.Id,
-                    TelegramId = channel.TelegramId,
-                    Title = channel.Title ?? channel.TelegramId.ToString()
-                });
-            }
-        }
+        var selected = groups
+            ? await db.Groups.Where(g => ids.Contains(g.Id)).Select(g => new ChatInviteTargetItem
+                { Id = g.Id, TelegramId = g.TelegramId, Title = g.Title }).ToDictionaryAsync(g => g.Id, cancellationToken)
+            : await db.Channels.Where(c => ids.Contains(c.Id)).Select(c => new ChatInviteTargetItem
+                { Id = c.Id, TelegramId = c.TelegramId, Title = c.Title }).ToDictionaryAsync(c => c.Id, cancellationToken);
+        if (selected.Count == 0)
+            return Results.BadRequest(new OperationResultDto(false, $"未找到可邀请的{kind}"));
 
-        if (targets.Count == 0)
-            return Results.BadRequest(new OperationResultDto(false, "未找到可邀请的频道"));
-
-        var accountScope = await ResolveInviteExecuteAccountScopeAsync(
-            request.AccountId,
-            request.AccountCategoryId,
-            accountManagement);
-
+        var scope = await ResolveInviteExecuteAccountScopeAsync(request.AccountId, request.AccountCategoryId, accounts);
         var config = new BatchInviteTaskConfig
         {
-            AccountId = accountScope.PrimaryAccountId,
-            AccountCategoryId = accountScope.CategoryId,
-            AccountScopeName = accountScope.ScopeName,
-            ExecuteAccountIds = accountScope.AccountIds,
+            AccountId = scope.PrimaryAccountId,
+            AccountCategoryId = scope.CategoryId,
+            AccountScopeName = scope.ScopeName,
+            ExecuteAccountIds = scope.AccountIds,
             DelayMs = Math.Clamp(request.DelayMs ?? 2000, 0, 30000),
             Usernames = usernames.ToList(),
-            Targets = targets,
+            Targets = ids.Where(selected.ContainsKey).Select(id => selected[id]).ToList(),
             RequestedAtUtc = DateTime.UtcNow
         };
 
-        var task = await taskManagement.CreateTaskAsync(new BatchTask
+        var task = await tasks.CreateTaskAsync(new BatchTask
         {
-            TaskType = BatchTaskTypes.ChannelInviteUsers,
+            TaskType = groups ? BatchTaskTypes.GroupInviteUsers : BatchTaskTypes.ChannelInviteUsers,
             Total = config.Targets.Count * config.Usernames.Count,
-            Completed = 0,
-            Failed = 0,
-            Config = JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true })
+            Config = JsonSerializer.Serialize(config)
         });
-
         return Results.Ok(ToDto(task));
     }
 
-    private static async Task<IResult> BatchSetChannelAdminsAsync(
-        ChannelAdminBatchRequestDto request,
-        ChannelManagementService channelManagement,
-        IChannelService channelService,
-        CancellationToken cancellationToken)
+    private static Task<IResult> BatchSetChannelAdminsAsync(ChannelAdminBatchRequestDto request, AppDbContext db,
+        IChannelService channelService, CancellationToken cancellationToken) =>
+        BatchSetChatAdminsAsync(request, db, groups: false, channelService.SetAdminAsync, cancellationToken);
+
+    private static Task<IResult> BatchSetGroupAdminsAsync(ChannelAdminBatchRequestDto request, AppDbContext db,
+        IGroupService groupService, CancellationToken cancellationToken) =>
+        BatchSetChatAdminsAsync(request, db, groups: true, groupService.SetAdminAsync, cancellationToken);
+
+    internal static async Task<IResult> BatchSetChatAdminsAsync(ChannelAdminBatchRequestDto request, AppDbContext db,
+        bool groups, Func<int, long, string, AdminRights, string, Task<bool>> setAdmin, CancellationToken cancellationToken)
     {
+        var kind = groups ? "群组" : "频道";
         var ids = NormalizeIds(request.Ids);
         var usernames = NormalizeUsernames(request.Usernames);
         if (ids.Count == 0)
-            return Results.BadRequest(new OperationResultDto(false, "请先选择频道"));
+            return Results.BadRequest(new OperationResultDto(false, $"请先选择{kind}"));
         if (usernames.Count == 0)
-            return Results.BadRequest(new OperationResultDto(false, "请填写用户名"));
+            return Results.BadRequest(new OperationResultDto(false, "请填写管理员用户名"));
 
         var rights = request.Rights > 0 ? (AdminRights)request.Rights : AdminRights.BasicAdmin;
         var title = string.IsNullOrWhiteSpace(request.AdminTitle) ? "Admin" : request.AdminTitle.Trim();
         var delayMs = Math.Clamp(request.DelayMs ?? 1500, 0, 30000);
+        var targets = await ChatOperationTarget.LoadSelectedAsync(db, groups, ids, request.AccountId, cancellationToken);
         var results = new List<AccountOperationItemDto>();
+        var hasPrevious = false;
+        string? limit = null;
         foreach (var id in ids)
         {
-            var channel = await channelManagement.GetChannelAsync(id);
-            if (channel == null)
+            cancellationToken.ThrowIfCancellationRequested();
+            var target = targets.GetValueOrDefault(id);
+            if (limit != null || target?.AccountId is not > 0)
             {
-                results.Add(new AccountOperationItemDto(id, null, false, "设置失败", "频道不存在"));
-                continue;
-            }
-
-            var accountId = request.AccountId is > 0 ? request.AccountId : await channelManagement.ResolveExecuteAccountIdAsync(channel);
-            if (accountId is not > 0)
-            {
-                results.Add(new AccountOperationItemDto(id, channel.Title, false, "设置失败", "该频道暂无可用执行账号"));
+                results.Add(UnavailableChat(id, target, kind, "设置失败", limit));
                 continue;
             }
 
@@ -3969,254 +4305,89 @@ public static class PanelAdminApiEndpoints
             foreach (var username in usernames)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (hasPrevious && delayMs > 0)
+                    await Task.Delay(delayMs, cancellationToken);
+                hasPrevious = true;
                 try
                 {
-                    var ok = await channelService.SetAdminAsync(accountId.Value, channel.TelegramId, username, rights, title);
-                    if (ok)
+                    if (await setAdmin(target.AccountId.Value, target.TelegramId, username, rights, title))
                         success++;
                     else
                         failures.Add($"{username}: 失败");
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex.GetBaseException() is TL.RpcException flood && TelegramRpcErrorTranslator.IsFloodWait(flood))
+                {
+                    limit = TelegramRpcErrorTranslator.FloodWaitMessage("设置管理员", flood);
+                    failures.Insert(0, limit);
+                    break;
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
                     failures.Add($"{username}: {ex.Message}");
                 }
-
-                if (delayMs > 0)
-                    await Task.Delay(delayMs, cancellationToken);
             }
 
             var okAll = failures.Count == 0;
-            results.Add(new AccountOperationItemDto(
-                id,
-                channel.Title,
-                okAll,
-                $"设置成功 {success}/{usernames.Count}",
+            results.Add(new AccountOperationItemDto(id, target.Title, okAll, $"设置成功 {success}/{usernames.Count}",
                 okAll ? null : string.Join("；", failures.Take(10))));
         }
-
         return Results.Ok(new AccountBatchOperationResultDto(results.Count(x => x.Success), results.Count(x => !x.Success), results));
     }
 
-    private static async Task<IResult> BatchKickChannelUsersAsync(
-        ChannelKickBatchRequestDto request,
-        ChannelManagementService channelManagement,
-        IChannelService channelService,
+    private static Task<IResult> BatchKickChannelUsersAsync(ChannelKickBatchRequestDto request, AppDbContext db,
+        IChannelService channelService, CancellationToken cancellationToken) =>
+        BatchKickChatUsersAsync(request, db, groups: false, channelService.KickUserByUserIdAsync, channelService.KickUserAsync, cancellationToken);
+
+    private static Task<IResult> BatchKickGroupUsersAsync(ChannelKickBatchRequestDto request, AppDbContext db,
+        IGroupService groupService, CancellationToken cancellationToken) =>
+        BatchKickChatUsersAsync(request, db, groups: true, groupService.KickUserByUserIdAsync, groupService.KickUserAsync, cancellationToken);
+
+    private static async Task<IResult> BatchKickChatUsersAsync(ChannelKickBatchRequestDto request, AppDbContext db,
+        bool groups, Func<int, long, long, bool, Task<bool>> kickById, Func<int, long, string, bool, Task<bool>> kickByName,
         CancellationToken cancellationToken)
     {
+        var kind = groups ? "群组" : "频道";
         var ids = NormalizeIds(request.Ids);
         var (userId, username) = ParseUserTarget(request.Target);
         if (ids.Count == 0)
-            return Results.BadRequest(new OperationResultDto(false, "请先选择频道"));
+            return Results.BadRequest(new OperationResultDto(false, $"请先选择{kind}"));
         if (userId == null && string.IsNullOrWhiteSpace(username))
             return Results.BadRequest(new OperationResultDto(false, "请填写用户名或用户 ID"));
 
+        var targets = await ChatOperationTarget.LoadSelectedAsync(db, groups, ids, request.AccountId, cancellationToken);
         var results = new List<AccountOperationItemDto>();
+        string? limit = null;
         foreach (var id in ids)
         {
-            var channel = await channelManagement.GetChannelAsync(id);
-            if (channel == null)
+            cancellationToken.ThrowIfCancellationRequested();
+            var target = targets.GetValueOrDefault(id);
+            if (limit != null || target?.AccountId is not > 0)
             {
-                results.Add(new AccountOperationItemDto(id, null, false, "踢出失败", "频道不存在"));
-                continue;
-            }
-
-            var accountId = request.AccountId is > 0 ? request.AccountId : await channelManagement.ResolveExecuteAccountIdAsync(channel);
-            if (accountId is not > 0)
-            {
-                results.Add(new AccountOperationItemDto(id, channel.Title, false, "踢出失败", "该频道暂无可用执行账号"));
+                results.Add(UnavailableChat(id, target, kind, "踢出失败", limit));
                 continue;
             }
 
             try
             {
-                cancellationToken.ThrowIfCancellationRequested();
                 var ok = userId.HasValue
-                    ? await channelService.KickUserByUserIdAsync(accountId.Value, channel.TelegramId, userId.Value, request.PermanentBan)
-                    : await channelService.KickUserAsync(accountId.Value, channel.TelegramId, username!, request.PermanentBan);
-                results.Add(new AccountOperationItemDto(id, channel.Title, ok, ok ? "已踢出" : "踢出失败", ok ? null : "操作返回失败"));
+                    ? await kickById(target.AccountId.Value, target.TelegramId, userId.Value, request.PermanentBan)
+                    : await kickByName(target.AccountId.Value, target.TelegramId, username!, request.PermanentBan);
+                results.Add(new AccountOperationItemDto(id, target.Title, ok, ok ? "已踢出" : "踢出失败", ok ? null : "操作返回失败"));
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                results.Add(new AccountOperationItemDto(id, channel.Title, false, "踢出失败", ex.Message));
+                if (ex.GetBaseException() is TL.RpcException flood && TelegramRpcErrorTranslator.IsFloodWait(flood))
+                    limit = TelegramRpcErrorTranslator.FloodWaitMessage("移除成员", flood);
+                results.Add(new AccountOperationItemDto(id, target.Title, false, "踢出失败", limit ?? ex.Message));
             }
         }
-
         return Results.Ok(new AccountBatchOperationResultDto(results.Count(x => x.Success), results.Count(x => !x.Success), results));
     }
 
-    private static async Task<IResult> BatchInviteGroupsAsync(
-        ChannelUserBatchRequestDto request,
-        GroupManagementService groupManagement,
-        AccountManagementService accountManagement,
-        BatchTaskManagementService taskManagement)
+    private static AccountOperationItemDto UnavailableChat(int id, ChatOperationTarget? target, string kind, string failure, string? limit)
     {
-        var ids = NormalizeIds(request.Ids);
-        var usernames = NormalizeUsernames(request.Usernames);
-        if (ids.Count == 0)
-            return Results.BadRequest(new OperationResultDto(false, "请先选择群组"));
-        if (usernames.Count == 0)
-            return Results.BadRequest(new OperationResultDto(false, "请填写用户名"));
-
-        var targets = new List<ChatInviteTargetItem>();
-        foreach (var id in ids)
-        {
-            var group = await groupManagement.GetGroupAsync(id);
-            if (group != null)
-            {
-                targets.Add(new ChatInviteTargetItem
-                {
-                    Id = group.Id,
-                    TelegramId = group.TelegramId,
-                    Title = group.Title ?? group.TelegramId.ToString()
-                });
-            }
-        }
-
-        if (targets.Count == 0)
-            return Results.BadRequest(new OperationResultDto(false, "未找到可邀请的群组"));
-
-        var accountScope = await ResolveInviteExecuteAccountScopeAsync(
-            request.AccountId,
-            request.AccountCategoryId,
-            accountManagement);
-
-        var config = new BatchInviteTaskConfig
-        {
-            AccountId = accountScope.PrimaryAccountId,
-            AccountCategoryId = accountScope.CategoryId,
-            AccountScopeName = accountScope.ScopeName,
-            ExecuteAccountIds = accountScope.AccountIds,
-            DelayMs = Math.Clamp(request.DelayMs ?? 2000, 0, 30000),
-            Usernames = usernames.ToList(),
-            Targets = targets,
-            RequestedAtUtc = DateTime.UtcNow
-        };
-
-        var task = await taskManagement.CreateTaskAsync(new BatchTask
-        {
-            TaskType = BatchTaskTypes.GroupInviteUsers,
-            Total = config.Targets.Count * config.Usernames.Count,
-            Completed = 0,
-            Failed = 0,
-            Config = JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true })
-        });
-
-        return Results.Ok(ToDto(task));
-    }
-
-    private static async Task<IResult> BatchSetGroupAdminsAsync(
-        ChannelAdminBatchRequestDto request,
-        GroupManagementService groupManagement,
-        IGroupService groupService,
-        CancellationToken cancellationToken)
-    {
-        var ids = NormalizeIds(request.Ids);
-        var usernames = NormalizeUsernames(request.Usernames);
-        if (ids.Count == 0)
-            return Results.BadRequest(new OperationResultDto(false, "请先选择群组"));
-        if (usernames.Count == 0)
-            return Results.BadRequest(new OperationResultDto(false, "请填写用户名"));
-
-        var rights = request.Rights > 0 ? (AdminRights)request.Rights : AdminRights.BasicAdmin;
-        var title = string.IsNullOrWhiteSpace(request.AdminTitle) ? "Admin" : request.AdminTitle.Trim();
-        var delayMs = Math.Clamp(request.DelayMs ?? 1500, 0, 30000);
-        var results = new List<AccountOperationItemDto>();
-        foreach (var id in ids)
-        {
-            var group = await groupManagement.GetGroupAsync(id);
-            if (group == null)
-            {
-                results.Add(new AccountOperationItemDto(id, null, false, "设置失败", "群组不存在"));
-                continue;
-            }
-
-            var accountId = request.AccountId is > 0 ? request.AccountId : await groupManagement.ResolveExecuteAccountIdAsync(group);
-            if (accountId is not > 0)
-            {
-                results.Add(new AccountOperationItemDto(id, group.Title, false, "设置失败", "该群组暂无可用执行账号"));
-                continue;
-            }
-
-            var success = 0;
-            var failures = new List<string>();
-            foreach (var username in usernames)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                try
-                {
-                    var ok = await groupService.SetAdminAsync(accountId.Value, group.TelegramId, username, rights, title);
-                    if (ok)
-                        success++;
-                    else
-                        failures.Add($"{username}: 失败");
-                }
-                catch (Exception ex)
-                {
-                    failures.Add($"{username}: {ex.Message}");
-                }
-
-                if (delayMs > 0)
-                    await Task.Delay(delayMs, cancellationToken);
-            }
-
-            var okAll = failures.Count == 0;
-            results.Add(new AccountOperationItemDto(
-                id,
-                group.Title,
-                okAll,
-                $"设置成功 {success}/{usernames.Count}",
-                okAll ? null : string.Join("；", failures.Take(10))));
-        }
-
-        return Results.Ok(new AccountBatchOperationResultDto(results.Count(x => x.Success), results.Count(x => !x.Success), results));
-    }
-
-    private static async Task<IResult> BatchKickGroupUsersAsync(
-        ChannelKickBatchRequestDto request,
-        GroupManagementService groupManagement,
-        IGroupService groupService,
-        CancellationToken cancellationToken)
-    {
-        var ids = NormalizeIds(request.Ids);
-        var (userId, username) = ParseUserTarget(request.Target);
-        if (ids.Count == 0)
-            return Results.BadRequest(new OperationResultDto(false, "请先选择群组"));
-        if (userId == null && string.IsNullOrWhiteSpace(username))
-            return Results.BadRequest(new OperationResultDto(false, "请填写用户名或用户 ID"));
-
-        var results = new List<AccountOperationItemDto>();
-        foreach (var id in ids)
-        {
-            var group = await groupManagement.GetGroupAsync(id);
-            if (group == null)
-            {
-                results.Add(new AccountOperationItemDto(id, null, false, "踢出失败", "群组不存在"));
-                continue;
-            }
-
-            var accountId = request.AccountId is > 0 ? request.AccountId : await groupManagement.ResolveExecuteAccountIdAsync(group);
-            if (accountId is not > 0)
-            {
-                results.Add(new AccountOperationItemDto(id, group.Title, false, "踢出失败", "该群组暂无可用执行账号"));
-                continue;
-            }
-
-            try
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var ok = userId.HasValue
-                    ? await groupService.KickUserByUserIdAsync(accountId.Value, group.TelegramId, userId.Value, request.PermanentBan)
-                    : await groupService.KickUserAsync(accountId.Value, group.TelegramId, username!, request.PermanentBan);
-                results.Add(new AccountOperationItemDto(id, group.Title, ok, ok ? "已踢出" : "踢出失败", ok ? null : "操作返回失败"));
-            }
-            catch (Exception ex)
-            {
-                results.Add(new AccountOperationItemDto(id, group.Title, false, "踢出失败", ex.Message));
-            }
-        }
-
-        return Results.Ok(new AccountBatchOperationResultDto(results.Count(x => x.Success), results.Count(x => !x.Success), results));
+        var error = target == null ? $"{kind}不存在" : $"该{kind}暂无可用执行账号";
+        return new AccountOperationItemDto(id, target?.Title, false, limit == null ? failure : "未执行", limit ?? error);
     }
 
     private static async Task<IResult> ExportChannelLinkAsync(int id, ChannelManagementService channelManagement, IChannelService channelService)
@@ -4312,7 +4483,7 @@ public static class PanelAdminApiEndpoints
         if (executorAccountId is not > 0)
             return Results.BadRequest(new OperationResultDto(false, "该频道没有本地创建者记录，请先选择当前创建者账号执行"));
 
-        var executor = await accountManagement.GetAccountAsync(executorAccountId.Value);
+        var executor = await accountManagement.GetForOperationAsync(executorAccountId.Value);
         if (executor == null)
             return Results.NotFound(new OperationResultDto(false, "执行账号不存在"));
 
@@ -4364,7 +4535,7 @@ public static class PanelAdminApiEndpoints
         if (executorAccountId is not > 0)
             return Results.BadRequest(new OperationResultDto(false, "该群组没有本地创建者记录，请先选择当前创建者账号执行"));
 
-        var executor = await accountManagement.GetAccountAsync(executorAccountId.Value);
+        var executor = await accountManagement.GetForOperationAsync(executorAccountId.Value);
         if (executor == null)
             return Results.NotFound(new OperationResultDto(false, "执行账号不存在"));
 
@@ -4397,13 +4568,12 @@ public static class PanelAdminApiEndpoints
         return Results.Ok(new OperationResultDto(true, message));
     }
 
-    private static async Task<IResult> GetChannelGroupsAsync(ChannelGroupManagementService groupManagement)
+    private static async Task<IResult> GetChannelGroupsAsync(AppDbContext db, CancellationToken cancellationToken)
     {
-        var items = (await groupManagement.GetAllGroupsAsync())
-            .OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
-            .Select(ToDto)
-            .ToList();
-        return Results.Ok(items);
+        var items = await db.ChannelGroups.AsNoTracking()
+            .Select(g => new SimpleCategoryDto(g.Id, g.Name, g.Description, g.Channels.Count, g.CreatedAt))
+            .ToListAsync(cancellationToken);
+        return Results.Ok(items.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase));
     }
 
     private static async Task<IResult> CreateChannelGroupAsync(SaveSimpleCategoryRequestDto request, ChannelGroupManagementService groupManagement)
@@ -4491,13 +4661,12 @@ public static class PanelAdminApiEndpoints
         }
     }
 
-    private static async Task<IResult> GetGroupCategoriesAsync(GroupCategoryManagementService categoryManagement)
+    private static async Task<IResult> GetGroupCategoriesAsync(AppDbContext db, CancellationToken cancellationToken)
     {
-        var items = (await categoryManagement.GetAllCategoriesAsync())
-            .OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
-            .Select(ToDto)
-            .ToList();
-        return Results.Ok(items);
+        var items = await db.GroupCategories.AsNoTracking()
+            .Select(c => new SimpleCategoryDto(c.Id, c.Name, c.Description, c.Groups.Count, c.CreatedAt))
+            .ToListAsync(cancellationToken);
+        return Results.Ok(items.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase));
     }
 
     private static async Task<IResult> CreateGroupCategoryAsync(SaveSimpleCategoryRequestDto request, GroupCategoryManagementService categoryManagement)
@@ -4585,12 +4754,12 @@ public static class PanelAdminApiEndpoints
         }
     }
 
-    private static async Task<IResult> GetBotsAsync(BotManagementService botManagement)
+    private static async Task<IResult> GetBotsAsync(AppDbContext db, CancellationToken cancellationToken)
     {
-        var items = (await botManagement.GetAllBotsAsync())
+        var items = await db.Bots.AsNoTracking()
             .OrderBy(x => x.Id)
-            .Select(ToBotManagementDto)
-            .ToList();
+            .Select(b => new BotManagementDto(b.Id, b.Name, b.Username, b.IsActive, b.ChannelMembers.Count, b.CreatedAt, b.LastSyncAt))
+            .ToListAsync(cancellationToken);
         return Results.Ok(items);
     }
 
@@ -4631,13 +4800,12 @@ public static class PanelAdminApiEndpoints
         return Results.Ok(new OperationResultDto(true, "机器人已删除"));
     }
 
-    private static async Task<IResult> GetBotChannelCategoriesAsync(BotManagementService botManagement)
+    private static async Task<IResult> GetBotChannelCategoriesAsync(AppDbContext db, CancellationToken cancellationToken)
     {
-        var items = (await botManagement.GetCategoriesAsync())
-            .OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
-            .Select(ToDto)
-            .ToList();
-        return Results.Ok(items);
+        var items = await db.BotChannelCategories.AsNoTracking()
+            .Select(c => new SimpleCategoryDto(c.Id, c.Name, c.Description, c.Channels.Count, c.CreatedAt))
+            .ToListAsync(cancellationToken);
+        return Results.Ok(items.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase));
     }
 
     private static async Task<IResult> CreateBotChannelCategoryAsync(SaveSimpleCategoryRequestDto request, BotManagementService botManagement)
@@ -4658,7 +4826,7 @@ public static class PanelAdminApiEndpoints
         return Results.Ok(new OperationResultDto(true, "分类已删除"));
     }
 
-    private static async Task<IResult> GetBotChannelsPageAsync(
+    internal static async Task<IResult> GetBotChannelsPageAsync(
         int? page,
         int? pageSize,
         int? botId,
@@ -4666,6 +4834,7 @@ public static class PanelAdminApiEndpoints
         int? status,
         string? search,
         BotManagementService botManagement,
+        AppDbContext db,
         CancellationToken cancellationToken)
     {
         var safePage = Math.Max(1, page ?? 1);
@@ -4679,19 +4848,32 @@ public static class PanelAdminApiEndpoints
             safePageSize,
             cancellationToken);
 
-        var dtos = new List<BotChannelListItemDto>();
-        foreach (var item in items)
-        {
-            var boundBots = await botManagement.GetChannelBoundBotsAsync(item.TelegramId);
-            dtos.Add(ToBotChannelListDto(item, boundBots));
-        }
+        var bindings = await LoadBotBindingsAsync(db, items.Select(item => item.Id).ToArray(), cancellationToken);
+        var dtos = items.Select(item => ToBotChannelListDto(item, bindings[item.Id])).ToList();
 
         return Results.Ok(new PagedResultDto<BotChannelListItemDto>(dtos, total, safePage, safePageSize));
+    }
+
+    private static async Task<ILookup<int, BotBindingDto>> LoadBotBindingsAsync(
+        AppDbContext db, int[] channelIds, CancellationToken cancellationToken)
+    {
+        // 机器人筛选只决定展示哪些频道。每个频道仍须显示其全部绑定。
+        if (channelIds.Length == 0)
+            return Enumerable.Empty<BotBindingDto>().ToLookup(_ => 0);
+
+        var bindings = await db.BotChannelMembers.AsNoTracking()
+            .Where(m => channelIds.Contains(m.BotChannelId) && m.BotId > 0)
+            .Select(m => new { m.BotChannelId, m.BotId, m.Bot.Name, m.Bot.Username })
+            .ToListAsync(cancellationToken);
+        return bindings.OrderBy(m => m.Name, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(m => m.BotId)
+            .ToLookup(m => m.BotChannelId, m => new BotBindingDto(m.BotId, m.Name, m.Username));
     }
 
     private static async Task<IResult> GetBotChannelDetailAsync(
         int id,
         int botId,
+        AppDbContext db,
         BotManagementService botManagement,
         BotTelegramService botTelegram,
         CancellationToken cancellationToken)
@@ -4699,7 +4881,7 @@ public static class PanelAdminApiEndpoints
         if (botId <= 0)
             return Results.BadRequest(new OperationResultDto(false, "请先选择机器人"));
 
-        var channel = (await botManagement.GetChatsAsync(botId)).FirstOrDefault(x => x.Id == id);
+        var channel = (await botManagement.GetSelectedChatsAsync(botId, [id], cancellationToken)).FirstOrDefault();
         if (channel == null)
             return Results.NotFound(new OperationResultDto(false, "Bot 频道不存在"));
 
@@ -4713,9 +4895,9 @@ public static class PanelAdminApiEndpoints
             // 保留本地记录，避免详情弹窗因临时 Bot API 拉取失败而完全打不开。
         }
 
-        var boundBots = await botManagement.GetChannelBoundBotsAsync(channel.TelegramId);
+        var bindings = await LoadBotBindingsAsync(db, [id], cancellationToken);
         return Results.Ok(new BotChannelDetailDto(
-            ToBotChannelListDto(channel, boundBots),
+            ToBotChannelListDto(channel, bindings[id]),
             chatInfo == null
                 ? null
                 : new BotChannelRemoteInfoDto(
@@ -4730,6 +4912,7 @@ public static class PanelAdminApiEndpoints
     private static async Task<IResult> GetBotChannelAdminsAsync(
         int id,
         int botId,
+        PanelAvatarService avatars,
         BotManagementService botManagement,
         BotTelegramService botTelegram,
         CancellationToken cancellationToken)
@@ -4737,11 +4920,12 @@ public static class PanelAdminApiEndpoints
         if (botId <= 0)
             return Results.BadRequest(new OperationResultDto(false, "请先选择机器人"));
 
-        var channel = (await botManagement.GetChatsAsync(botId)).FirstOrDefault(x => x.Id == id);
+        var channel = (await botManagement.GetSelectedChatsAsync(botId, [id], cancellationToken)).FirstOrDefault();
         if (channel == null)
             return Results.NotFound(new OperationResultDto(false, "Bot 频道不存在"));
 
         var admins = await botTelegram.GetChatAdminsAsync(botId, channel.TelegramId, cancellationToken);
+        avatars.RememberBotAdmins(id, botId, admins);
         return Results.Ok(admins.Select(ToDto).ToList());
     }
 
@@ -4749,6 +4933,7 @@ public static class PanelAdminApiEndpoints
         int id,
         int botId,
         HttpRequest httpRequest,
+        AppDbContext db,
         BotManagementService botManagement,
         BotTelegramService botTelegram,
         CancellationToken cancellationToken)
@@ -4758,7 +4943,7 @@ public static class PanelAdminApiEndpoints
         if (!httpRequest.HasFormContentType)
             return Results.BadRequest(new OperationResultDto(false, "请使用 multipart/form-data 保存频道信息"));
 
-        var channel = (await botManagement.GetChatsAsync(botId)).FirstOrDefault(x => x.Id == id);
+        var channel = (await botManagement.GetSelectedChatsAsync(botId, [id], cancellationToken)).FirstOrDefault();
         if (channel == null)
             return Results.NotFound(new OperationResultDto(false, "Bot 频道不存在"));
 
@@ -4805,8 +4990,8 @@ public static class PanelAdminApiEndpoints
             CreatedAt = channel.CreatedAt
         });
 
-        var boundBots = await botManagement.GetChannelBoundBotsAsync(updated.TelegramId);
-        return Results.Ok(ToBotChannelListDto(updated, boundBots));
+        var bindings = await LoadBotBindingsAsync(db, [updated.Id], cancellationToken);
+        return Results.Ok(ToBotChannelListDto(updated, bindings[updated.Id]));
     }
 
     private static async Task<IResult> SetBotChannelCategoryAsync(int id, SetCategoryRequestDto request, BotManagementService botManagement)
@@ -4815,17 +5000,17 @@ public static class PanelAdminApiEndpoints
         return Results.Ok(new OperationResultDto(true, "Bot 频道分类已更新"));
     }
 
-    private static async Task<IResult> BatchSetBotChannelCategoryAsync(BatchSetCategoryRequestDto request, BotManagementService botManagement)
+    private static async Task<IResult> BatchSetBotChannelCategoryAsync(
+        BatchSetCategoryRequestDto request, BotManagementService botManagement, CancellationToken cancellationToken)
     {
         var ids = NormalizeIds(request.Ids);
         if (ids.Count == 0)
             return Results.BadRequest(new OperationResultDto(false, "请先选择 Bot 频道"));
-        foreach (var id in ids)
-            await botManagement.SetChannelCategoryAsync(id, request.CategoryId);
+        await botManagement.SetChannelCategoriesAsync(ids, request.CategoryId, cancellationToken);
         return Results.Ok(new OperationResultDto(true, $"分类已更新：{ids.Count} 个 Bot 频道"));
     }
 
-    private static async Task<IResult> BatchDeleteBotChannelsAsync(BatchBotChannelDeleteRequestDto request, BotManagementService botManagement)
+    private static async Task<IResult> BatchDeleteBotChannelsAsync(BatchBotChannelDeleteRequestDto request, BotManagementService botManagement, CancellationToken cancellationToken)
     {
         var ids = NormalizeIds(request.Ids);
         if (ids.Count == 0)
@@ -4834,11 +5019,10 @@ public static class PanelAdminApiEndpoints
         var deleted = 0;
         var removedTotal = 0;
         var selectedBotIds = NormalizeIds(request.BotIds);
-        var chats = (await botManagement.GetChatsAsync(0)).ToList();
+        var chats = (await botManagement.GetSelectedChatsAsync(0, ids, cancellationToken)).ToDictionary(x => x.Id);
         foreach (var id in ids)
         {
-            var channel = chats.FirstOrDefault(x => x.Id == id);
-            if (channel == null)
+            if (!chats.TryGetValue(id, out var channel))
                 continue;
 
             if (selectedBotIds.Count > 0)
@@ -4871,10 +5055,10 @@ public static class PanelAdminApiEndpoints
     {
         if (botId <= 0)
             return Results.BadRequest(new OperationResultDto(false, "请先选择机器人"));
-        var channel = (await botManagement.GetChatsAsync(botId)).FirstOrDefault(x => x.Id == id);
+        var channel = (await botManagement.GetSelectedChatsAsync(botId, [id], cancellationToken)).FirstOrDefault();
         if (channel == null)
             return Results.NotFound(new OperationResultDto(false, "Bot 频道不存在"));
-        return Results.Ok(new LinkResultDto(await botTelegram.ExportInviteLinkAsync(botId, channel.TelegramId, cancellationToken)));
+        return Results.Ok(new LinkResultDto(await botTelegram.ExportInviteLinkAsync(botId, channel, cancellationToken)));
     }
 
     private static async Task<IResult> CheckBotChannelStatusAsync(
@@ -4889,9 +5073,7 @@ public static class PanelAdminApiEndpoints
         if (ids.Count == 0)
             return Results.BadRequest(new OperationResultDto(false, "请先选择 Bot 频道"));
 
-        var channels = (await botManagement.GetChatsAsync(request.BotId))
-            .Where(x => ids.Contains(x.Id))
-            .ToList();
+        var channels = await botManagement.GetSelectedChatsAsync(request.BotId, ids, cancellationToken);
         var result = await botTelegram.CheckChannelsStatusAsync(request.BotId, channels.Select(x => x.TelegramId).ToList(), cancellationToken);
         return Results.Ok(new BotChannelStatusResultDto(
             result.SuccessCount,
@@ -4917,8 +5099,7 @@ public static class PanelAdminApiEndpoints
         if (userId is not > 0 && string.IsNullOrWhiteSpace(username))
             return Results.BadRequest(new OperationResultDto(false, "请填写用户 ID 或用户名"));
 
-        var channels = (await botManagement.GetChatsAsync(request.BotId))
-            .Where(x => ids.Contains(x.Id))
+        var channels = (await botManagement.GetSelectedChatsAsync(request.BotId, ids, cancellationToken))
             .GroupBy(x => x.TelegramId)
             .Select(x => x.First())
             .ToList();
@@ -4945,7 +5126,7 @@ public static class PanelAdminApiEndpoints
             .GroupBy(x => x.UserId)
             .ToDictionary(x => x.Key, x => x.First());
         var selectedAccount = request.SelectedAccountId > 0
-            ? await accountManagement.GetAccountAsync(request.SelectedAccountId)
+            ? await accountManagement.GetForOperationAsync(request.SelectedAccountId)
             : null;
         var results = new List<AccountOperationItemDto>();
 
@@ -4988,7 +5169,8 @@ public static class PanelAdminApiEndpoints
         BotChannelInviteRequestDto request,
         BotManagementService botManagement,
         AccountManagementService accountManagement,
-        BatchTaskManagementService taskManagement)
+        BatchTaskManagementService taskManagement,
+        CancellationToken cancellationToken)
     {
         if (request.BotId <= 0)
             return Results.BadRequest(new OperationResultDto(false, "请先选择机器人"));
@@ -4999,8 +5181,7 @@ public static class PanelAdminApiEndpoints
         if (usernames.Count == 0)
             return Results.BadRequest(new OperationResultDto(false, "请填写用户名"));
 
-        var channels = (await botManagement.GetChatsAsync(request.BotId))
-            .Where(x => ids.Contains(x.Id))
+        var channels = (await botManagement.GetSelectedChatsAsync(request.BotId, ids, cancellationToken))
             .GroupBy(x => x.TelegramId)
             .Select(x => x.First())
             .ToList();
@@ -5052,7 +5233,7 @@ public static class PanelAdminApiEndpoints
     {
         if (accountId is > 0)
         {
-            var account = await accountManagement.GetAccountAsync(accountId.Value);
+            var account = await accountManagement.GetForOperationAsync(accountId.Value);
             return account is { IsActive: true } && account.Category?.ExcludeFromOperations != true
                 ? new InviteExecuteAccountScope(account.Id, account.CategoryId, AccountScopeLabel(account), new List<int> { account.Id })
                 : new InviteExecuteAccountScope(accountId.Value, null, $"账号 {accountId.Value}", new List<int>());
@@ -5261,24 +5442,40 @@ public static class PanelAdminApiEndpoints
         BotChannelAdminDefaultsService defaults,
         CancellationToken cancellationToken)
     {
-        var rights = new BotTelegramService.BotAdminRights(
-            ManageChat: request.ManageChat,
-            ChangeInfo: request.ChangeInfo,
-            PostMessages: request.PostMessages,
-            EditMessages: request.EditMessages,
-            DeleteMessages: request.DeleteMessages,
-            InviteUsers: request.InviteUsers,
-            RestrictMembers: request.RestrictMembers,
-            PinMessages: request.PinMessages,
-            PromoteMembers: request.PromoteMembers);
+        var rights = request.ToRights();
         await defaults.SaveAsync(new BotChannelAdminDefaults(rights), cancellationToken);
         return Results.Ok(new OperationResultDto(true, "已保存默认权限"));
     }
 
+    private static async Task<IResult> GetBotChannelAdminPermissionsAsync(
+        BotChannelAdminPermissionsRequestDto request,
+        BotChannelAdminPermissionService permissions,
+        CancellationToken cancellationToken)
+    {
+        var ids = NormalizeIds(request.Ids);
+        if (request.BotId <= 0 || ids.Count == 0)
+            return Results.BadRequest(new OperationResultDto(false, "请选择机器人和目标频道"));
+        if (request.Mode is not ("account" or "bot") || request.SelectedAccountId < 0)
+            return Results.BadRequest(new OperationResultDto(false, "请选择有效的管理员执行方式"));
+
+        var preview = await permissions.ReadAsync(request.BotId, ids, request.Mode == "bot",
+            request.SelectedAccountId, NormalizeUsernames(request.Usernames), cancellationToken);
+        return Results.Ok(new
+        {
+            preview.HasBotTarget,
+            Items = preview.Items.Select(item => new
+            {
+                item.Id, item.Title, item.ExecutorId, item.ExecutorName,
+                Rights = (int)item.Grant.Rights, item.Grant.CanManageChat, item.Grant.Error
+            })
+        });
+    }
+
     private static async Task<IResult> CreateBotAdminsByAccountTaskAsync(
         BotAdminsByAccountTaskRequestDto request,
-        BotManagementService botManagement,
-        BatchTaskManagementService taskManagement)
+        BotChannelAdminPermissionService permissions,
+        BatchTaskManagementService taskManagement,
+        CancellationToken cancellationToken)
     {
         if (request.BotId <= 0)
             return Results.BadRequest(new OperationResultDto(false, "请先选择机器人"));
@@ -5289,14 +5486,14 @@ public static class PanelAdminApiEndpoints
         if (usernames.Count == 0)
             return Results.BadRequest(new OperationResultDto(false, "请填写用户名"));
 
-        var channels = (await botManagement.GetChatsAsync(request.BotId))
-            .Where(x => ids.Contains(x.Id))
-            .Select(x => new BotTaskChannelItem
-            {
-                TelegramId = x.TelegramId,
-                Title = x.Title ?? x.TelegramId.ToString()
-            })
-            .ToList();
+        if (request.Rights <= 0 || request.SelectedAccountId < 0)
+            return Results.BadRequest(new OperationResultDto(false, "请确认执行账号并至少选择一项管理员权限"));
+
+        var rights = (AdminRights)request.Rights;
+        var preview = await permissions.ReadAsync(request.BotId, ids, false, request.SelectedAccountId,
+            rights.HasFlag(AdminRights.InviteUsers) ? usernames : Array.Empty<string>(), cancellationToken);
+        var error = preview.Validate(rights, expectedExecutors: request.Executors);
+        if (error != null) return Results.Conflict(new OperationResultDto(false, error));
 
         var config = new BotChannelSetAdminsByAccountTaskConfig
         {
@@ -5304,9 +5501,9 @@ public static class PanelAdminApiEndpoints
             SelectedAccountId = request.SelectedAccountId,
             AdminTitle = string.IsNullOrWhiteSpace(request.AdminTitle) ? "Admin" : request.AdminTitle.Trim(),
             DelayMs = Math.Clamp(request.DelayMs ?? 1500, 0, 30000),
-            Rights = request.Rights > 0 ? request.Rights : (int)AdminRights.BasicAdmin,
+            Rights = request.Rights,
             Usernames = usernames.ToList(),
-            Channels = channels,
+            Channels = preview.Items.Select(x => x.ToTaskChannel()).ToList(),
             RequestedAtUtc = DateTime.UtcNow
         };
 
@@ -5323,8 +5520,9 @@ public static class PanelAdminApiEndpoints
 
     private static async Task<IResult> CreateBotAdminsByBotTaskAsync(
         BotAdminsByBotTaskRequestDto request,
-        BotManagementService botManagement,
-        BatchTaskManagementService taskManagement)
+        BotChannelAdminPermissionService permissions,
+        BatchTaskManagementService taskManagement,
+        CancellationToken cancellationToken)
     {
         if (request.BotId <= 0)
             return Results.BadRequest(new OperationResultDto(false, "请先选择机器人"));
@@ -5335,32 +5533,20 @@ public static class PanelAdminApiEndpoints
         if (userIds.Count == 0)
             return Results.BadRequest(new OperationResultDto(false, "请填写用户 ID"));
 
-        var channels = (await botManagement.GetChatsAsync(request.BotId))
-            .Where(x => ids.Contains(x.Id))
-            .Select(x => new BotTaskChannelItem
-            {
-                TelegramId = x.TelegramId,
-                Title = x.Title ?? x.TelegramId.ToString()
-            })
-            .ToList();
+        var rights = request.Rights?.ToRights();
+        if (rights == null || (!rights.ManageChat && rights.ToChannelRights() == AdminRights.None))
+            return Results.BadRequest(new OperationResultDto(false, "请至少选择一项管理员权限"));
+
+        var preview = await permissions.ReadAsync(request.BotId, ids, true, 0, Array.Empty<string>(), cancellationToken);
+        var error = preview.Validate(rights.ToChannelRights(), rights.ManageChat);
+        if (error != null) return Results.Conflict(new OperationResultDto(false, error));
 
         var config = new BotSetAdminsTaskConfig
         {
             BotId = request.BotId,
             UserIds = userIds,
-            Channels = channels,
-            Rights = request.Rights ?? new BotSetAdminsRightsPayload
-            {
-                ManageChat = true,
-                ChangeInfo = true,
-                InviteUsers = true,
-                PostMessages = true,
-                EditMessages = true,
-                DeleteMessages = true,
-                PinMessages = true,
-                RestrictMembers = true,
-                PromoteMembers = true
-            },
+            Channels = preview.Items.Select(x => x.ToTaskChannel()).ToList(),
+            Rights = request.Rights!,
             RequestedAtUtc = DateTime.UtcNow
         };
 
@@ -5378,7 +5564,7 @@ public static class PanelAdminApiEndpoints
     private static async Task<IResult> GetTasksAsync(
         int? count,
         BatchTaskManagementService taskManagement,
-        ScheduledTaskService scheduledTaskManagement,
+        AppDbContext db,
         ModuleContributionRegistry contributions,
         IEnumerable<IModuleTaskStatusProvider> statusProviders,
         ILoggerFactory loggerFactory,
@@ -5386,9 +5572,7 @@ public static class PanelAdminApiEndpoints
         CancellationToken cancellationToken)
     {
         var take = Math.Clamp(count ?? 50, 1, 500);
-        var tasks = (await taskManagement.GetTaskCenterItemsAsync(take, cancellationToken))
-            .OrderByDescending(x => x.CreatedAt)
-            .ToList();
+        var tasks = await taskManagement.GetTaskCenterItemsAsync(take, cancellationToken);
         var runtimeStates = await LoadRuntimeStatesAsync(
             tasks,
             statusProviders,
@@ -5400,10 +5584,13 @@ public static class PanelAdminApiEndpoints
                 task,
                 runtimeStates.GetValueOrDefault(task.Id)))
             .ToList();
-        var scheduled = (await scheduledTaskManagement.GetAllAsync(cancellationToken))
+        var scheduled = await db.ScheduledTasks.AsNoTracking()
             .OrderByDescending(x => x.CreatedAt)
-            .Select(ToScheduledTaskListDto)
-            .ToList();
+            .ThenByDescending(x => x.Id)
+            .Select(task => new ScheduledTaskDto(
+                task.Id, task.Name, task.TaskType, task.Status, task.Total, null, task.CronExpression,
+                task.NextRunAtUtc, task.LastRunAtUtc, task.LastBatchTaskId, task.CreatedAt, task.UpdatedAt))
+            .ToListAsync(cancellationToken);
         var definitions = contributions.Tasks
             .OrderBy(x => x.Definition.Category ?? "", StringComparer.OrdinalIgnoreCase)
             .ThenBy(x => x.Definition.Order)
@@ -6170,12 +6357,12 @@ public static class PanelAdminApiEndpoints
         return Results.Ok(new OperationResultDto(true, "已删除"));
     }
 
-    private static async Task<IResult> GetExternalApiBotsAsync(BotManagementService botManagement)
+    private static async Task<IResult> GetExternalApiBotsAsync(AppDbContext db, CancellationToken cancellationToken)
     {
-        var bots = (await botManagement.GetAllBotsAsync())
+        var bots = await db.Bots.AsNoTracking()
             .OrderBy(x => x.Id)
-            .Select(ToDto)
-            .ToList();
+            .Select(bot => new BotOptionDto(bot.Id, bot.Name, bot.Username, bot.IsActive))
+            .ToListAsync(cancellationToken);
         return Results.Ok(bots);
     }
 
@@ -6302,8 +6489,21 @@ public static class PanelAdminApiEndpoints
     private static VersionApplyResultDto ToDto(AppSelfUpdateApplyResult result) =>
         new(result.Success, result.Message, result.RestartScheduled, result.LatestTag, result.LatestVersion);
 
-    private static AccountDetailDto ToDetailDto(Account account) =>
-        new(
+    private static AccountDetailDto ToDetailDto(Account account)
+    {
+        TelegramClientDeviceProfile? device = null;
+        string? deviceError = null;
+        try
+        {
+            device = TelegramDeviceBinding.ReadSnapshot(account.DeviceProfileSnapshot);
+        }
+        catch (InvalidOperationException ex)
+        {
+            // 损坏的快照仍会阻止连接，但不能让已经成功的资料更新返回 500。
+            deviceError = ex.Message;
+        }
+
+        return new(
             account.Id,
             account.DisplayNumber,
             account.DisplayPhone,
@@ -6320,9 +6520,12 @@ public static class PanelAdminApiEndpoints
             account.CreatedAt,
             account.EstimatedRegistrationAt,
             account.LastSyncAt,
-            account.LastLoginAt);
+            account.LastLoginAt,
+            device,
+            deviceError);
+    }
 
-    private static AccountListItemDto ToDto(Account account) =>
+    private static AccountListItemDto ToDto(Account account, AccountProxyStatusDto? globalProxyStatus = null) =>
         new(
             account.Id,
             account.DisplayNumber,
@@ -6354,7 +6557,12 @@ public static class PanelAdminApiEndpoints
                     account.Proxy.ResinPlatform,
                     account.Proxy.IsEnabled,
                     account.Proxy.TestStatus,
-                    account.Proxy.EgressIp));
+                    account.Proxy.EgressIp,
+                    account.Proxy.LastTestedAtUtc),
+            account.TwoFactorResetUntilUtc,
+            account.TwoFactorResetReady,
+            account.ProxyId == null && account.UseGlobalProxy ? globalProxyStatus : null,
+            account.LastLoginAt);
 
     private static RiskAccountDto ToRiskAccountDto(Account account)
     {
@@ -6419,7 +6627,8 @@ public static class PanelAdminApiEndpoints
             membership.IsAdmin,
             group.Category?.Name,
             group.MemberCount,
-            membership.SyncedAt);
+            membership.SyncedAt,
+            group.TelegramId);
     }
 
     private static BatchTaskDto ToDto(BatchTask task, ModuleTaskRuntimeState? runtime = null) =>
@@ -6433,7 +6642,9 @@ public static class PanelAdminApiEndpoints
             task.Total,
             task.Completed,
             task.Failed,
-            task.Config,
+            task.TaskType is BatchTaskTypes.ChannelInviteUsers or BatchTaskTypes.BotChannelInviteUsers
+                ? BatchInviteTaskFailureFormatter.FormatDetailConfig(task.Config)
+                : task.Config,
             task.CreatedAt,
             task.StartedAt,
             task.CompletedAt,
@@ -6486,7 +6697,7 @@ public static class PanelAdminApiEndpoints
                 || matching.Count != 1)
                 continue;
 
-            var taskIds = taskGroup.Select(task => task.Id).ToArray();
+            var taskIds = taskGroup.Select(task => task.Id).ToHashSet();
             try
             {
                 var states = await matching[0].GetRuntimeStatesAsync(taskIds, cancellationToken);
@@ -6528,21 +6739,6 @@ public static class PanelAdminApiEndpoints
             task.Status,
             task.Total,
             task.ConfigJson,
-            task.CronExpression,
-            task.NextRunAtUtc,
-            task.LastRunAtUtc,
-            task.LastBatchTaskId,
-            task.CreatedAt,
-            task.UpdatedAt);
-
-    private static ScheduledTaskDto ToScheduledTaskListDto(ScheduledTask task) =>
-        new(
-            task.Id,
-            task.Name,
-            task.TaskType,
-            task.Status,
-            task.Total,
-            null,
             task.CronExpression,
             task.NextRunAtUtc,
             task.LastRunAtUtc,
@@ -6644,9 +6840,6 @@ public static class PanelAdminApiEndpoints
     private static KickApiDto ToDto(KickApiDefinition kick) =>
         new(kick.BotId, kick.UseAllChats, kick.ChatIds ?? new List<long>(), kick.PermanentBanDefault);
 
-    private static BotOptionDto ToDto(Bot bot) =>
-        new(bot.Id, bot.Name, bot.Username, bot.IsActive);
-
     private static BotChatOptionDto ToDto(BotChannel channel) =>
         new(
             channel.Id,
@@ -6655,9 +6848,6 @@ public static class PanelAdminApiEndpoints
             channel.Username,
             channel.IsBroadcast,
             channel.MemberCount);
-
-    private static OperationAccountDto ToOperationAccountDto(Account account) =>
-        new(account.Id, account.DisplayNumber, account.DisplayPhone, account.Nickname, account.Username, account.IsActive, account.CategoryId, account.Category?.Name);
 
     private static ChatAdminDto ToDto(ChannelAdminInfo admin) =>
         new(
@@ -6692,10 +6882,18 @@ public static class PanelAdminApiEndpoints
     private static SimpleCategoryDto ToDto(BotChannelCategory category) =>
         new(category.Id, category.Name, category.Description, category.Channels?.Count ?? 0, category.CreatedAt);
 
+    private static long? ToBotApiChatId(long telegramId, bool basicGroup)
+    {
+        if (telegramId == 0) return null;
+        if (telegramId < 0) return telegramId;
+        return basicGroup ? -telegramId : -1_000_000_000_000L - telegramId;
+    }
+
     private static ChannelListItemDto ToDto(Channel channel) =>
         new(
             channel.Id,
             channel.TelegramId,
+            ToBotApiChatId(channel.TelegramId, basicGroup: false),
             channel.Title,
             channel.Username,
             channel.MemberCount,
@@ -6720,6 +6918,8 @@ public static class PanelAdminApiEndpoints
         new(
             group.Id,
             group.TelegramId,
+            // 普通群同步时未设置访问哈希，存量记录中可能是空值或 0。
+            ToBotApiChatId(group.TelegramId, basicGroup: group.AccessHash is null or 0),
             group.Title,
             group.Username,
             group.MemberCount,
@@ -6774,7 +6974,7 @@ public static class PanelAdminApiEndpoints
             bot.CreatedAt,
             bot.LastSyncAt);
 
-    private static BotChannelListItemDto ToBotChannelListDto(BotChannel channel, IReadOnlyList<Bot>? boundBots = null) =>
+    private static BotChannelListItemDto ToBotChannelListDto(BotChannel channel, IEnumerable<BotBindingDto> boundBots) =>
         new(
             channel.Id,
             channel.TelegramId,
@@ -6787,12 +6987,12 @@ public static class PanelAdminApiEndpoints
             channel.Category?.Name,
             channel.ChannelStatusOk,
             channel.ChannelStatusCheckedAtUtc,
-            channel.ChannelStatusError,
+            channel.StatusDescription,
+            channel.PublicLinkLost,
+            channel.DirectLink,
             channel.CreatedAt,
             channel.SyncedAt,
-            (boundBots ?? Array.Empty<Bot>())
-                .Select(bot => new BotBindingDto(bot.Id, bot.Name, bot.Username))
-                .ToList());
+            boundBots.ToList());
 
     private static SyncResultDto ToDto(DataSyncService.SyncSummary summary, int? taskId) =>
         new(
@@ -6804,7 +7004,9 @@ public static class PanelAdminApiEndpoints
             summary.AccountFailures
                 .Select(x => new SyncFailureDto(x.AccountId, x.Phone, x.Error))
                 .ToList(),
-            summary.AccountFailures.Count == 0 ? "同步完成" : $"同步完成，失败 {summary.AccountFailures.Count} 个账号");
+            summary.AccountFailures.Count > 0 ? $"同步完成，失败 {summary.AccountFailures.Count} 个账号"
+                : summary.SkippedAccounts.Count > 0 ? $"已跳过同步，{summary.SkippedAccounts[0].Reason}" : "同步完成",
+            summary.SkippedAccounts.Count);
 
     private static ExternalApiDefinition FromDto(SaveExternalApiRequestDto request)
     {
@@ -7051,7 +7253,7 @@ public static class PanelAdminApiEndpoints
 
         if (targetAccountId is > 0)
         {
-            var selected = await accountManagement.GetAccountAsync(targetAccountId.Value);
+            var selected = await accountManagement.GetForOperationAsync(targetAccountId.Value);
             if (selected == null)
                 return (null, "选择的新所有者账号不存在");
             if (string.IsNullOrWhiteSpace(NormalizeUsername(selected.Username)))
@@ -7152,7 +7354,7 @@ public static class PanelAdminApiEndpoints
             loginId = Random.Shared.Next(1, int.MaxValue);
         }
         while (loginProxy.HasState(loginId)
-               || await accountManagement.GetAccountAsync(loginId) != null);
+               || await accountManagement.GetForOperationAsync(loginId) != null);
 
         return loginId;
     }
@@ -7171,6 +7373,7 @@ public static class PanelAdminApiEndpoints
             .ToList();
 
         var accounts = new List<AccountListItemDto>();
+        var accountIds = new Dictionary<string, int>();
         foreach (var phone in resultList
                      .Where(x => x.Success && !string.IsNullOrWhiteSpace(x.Phone))
                      .Select(x => PhoneNumberFormatter.NormalizeToDigits(x.Phone))
@@ -7179,11 +7382,16 @@ public static class PanelAdminApiEndpoints
         {
             var account = await accountManagement.GetAccountByPhoneAsync(phone);
             if (account != null)
+            {
                 accounts.Add(ToDto(account));
+                accountIds[phone] = account.Id;
+            }
         }
 
         return new ImportAccountsResponseDto(
-            resultList,
+            resultList.Select(item => item.Success && !string.IsNullOrWhiteSpace(item.Phone)
+                && accountIds.TryGetValue(PhoneNumberFormatter.NormalizeToDigits(item.Phone), out var accountId)
+                    ? item with { AccountId = accountId } : item).ToList(),
             accounts
                 .GroupBy(x => x.Id)
                 .Select(x => x.First())
@@ -7210,7 +7418,7 @@ public static class PanelAdminApiEndpoints
         try
         {
             await loginProxy.AbandonAsync(loginId, CancellationToken.None);
-            return true;
+            return !loginProxy.HasState(loginId);
         }
         catch
         {
@@ -7236,9 +7444,9 @@ public static class PanelAdminApiEndpoints
     {
         if (result.Success && result.Account != null)
         {
-            if (!loginProxy.HasState(loginId))
+            using var lease = loginProxy.ClaimAuthorizedLogin(loginId);
+            if (lease == null)
             {
-                await accountService.ReleaseClientAsync(loginId);
                 return Results.BadRequest(new AccountLoginResponseDto(
                     false,
                     loginId,
@@ -7247,27 +7455,18 @@ public static class PanelAdminApiEndpoints
                     null));
             }
 
-            var deviceProfileKey = loginProxy.GetDeviceProfileKey(loginId);
-
             Account? account = null;
             try
             {
-                account = await SaveLoggedInAccountAsync(
-                    result.Account,
-                    accountManagement,
-                    configuration,
-                    twoFactorPasswordToSave,
-                    activate: false,
-                    deviceProfileKey: deviceProfileKey);
-                await loginProxy.CompleteAsync(
-                    loginId,
-                    account.Id,
-                    cancellationToken);
+                account = await loginProxy.SaveAuthorizedAccountAsync(
+                    lease, result.Account, twoFactorPasswordToSave, cancellationToken);
+                await loginProxy.CompleteAsync(lease, account.Id, cancellationToken);
             }
             catch (Exception ex)
             {
+                lease.Dispose();
                 var message = await PreserveLoginFailureAsync(loginProxy, loginId,
-                    $"Telegram 登录成功，但代理绑定失败，账号已保持停用：{ex.Message}");
+                    $"登录保存或代理绑定失败：{ex.Message}");
                 try
                 {
                     await accountService.ReleaseClientAsync(loginId);
@@ -7292,7 +7491,7 @@ public static class PanelAdminApiEndpoints
                 await accountService.ReleaseClientAsync(loginId);
                 if (account.Id != loginId)
                     await accountService.ReleaseClientAsync(account.Id);
-                account = await accountManagement.GetAccountAsync(account.Id) ?? account;
+                account = await accountManagement.GetForOperationAsync(account.Id) ?? account;
             }
             catch
             {
@@ -7366,9 +7565,9 @@ public static class PanelAdminApiEndpoints
     {
         if (result.Success && result.Account != null)
         {
-            if (!loginProxy.HasState(result.LoginId))
+            using var lease = loginProxy.ClaimAuthorizedLogin(result.LoginId);
+            if (lease == null)
             {
-                await accountService.ReleaseCompletedQrLoginAsync(result.LoginId);
                 return Results.Ok(new AccountQrLoginResponseDto(
                     false,
                     result.LoginId,
@@ -7379,27 +7578,18 @@ public static class PanelAdminApiEndpoints
                     null));
             }
 
-            var deviceProfileKey = loginProxy.GetDeviceProfileKey(result.LoginId);
-
             Account? account = null;
             try
             {
-                account = await SaveLoggedInAccountAsync(
-                    result.Account,
-                    accountManagement,
-                    configuration,
-                    twoFactorPasswordToSave,
-                    activate: false,
-                    deviceProfileKey: deviceProfileKey);
-                await loginProxy.CompleteAsync(
-                    result.LoginId,
-                    account.Id,
-                    cancellationToken);
+                account = await loginProxy.SaveAuthorizedAccountAsync(
+                    lease, result.Account, twoFactorPasswordToSave, cancellationToken);
+                await loginProxy.CompleteAsync(lease, account.Id, cancellationToken);
             }
             catch (Exception ex)
             {
+                lease.Dispose();
                 var message = await PreserveLoginFailureAsync(loginProxy, result.LoginId,
-                    $"Telegram 登录成功，但代理绑定失败，账号已保持停用：{ex.Message}");
+                    $"扫码登录保存或代理绑定失败：{ex.Message}");
                 try
                 {
                     await accountService.ReleaseCompletedQrLoginAsync(result.LoginId);
@@ -7426,7 +7616,7 @@ public static class PanelAdminApiEndpoints
                 await accountService.ReleaseCompletedQrLoginAsync(result.LoginId);
                 if (account.Id != result.LoginId)
                     await accountService.ReleaseClientAsync(account.Id);
-                account = await accountManagement.GetAccountAsync(account.Id) ?? account;
+                account = await accountManagement.GetForOperationAsync(account.Id) ?? account;
             }
             catch
             {
@@ -7456,90 +7646,6 @@ public static class PanelAdminApiEndpoints
             result.QrLoginUrl,
             result.ExpiresAtUtc,
             null));
-    }
-
-    private static async Task<Account> SaveLoggedInAccountAsync(
-        AccountInfo accountInfo,
-        AccountManagementService accountManagement,
-        IConfiguration configuration,
-        string? twoFactorPasswordToSave = null,
-        bool activate = true,
-        string? deviceProfileKey = null)
-    {
-        int apiId;
-        string apiHash;
-        if (TelegramApiProfilePool.TryNormalizeCredentials(accountInfo.ApiId, accountInfo.ApiHash, out var assignedApiHash, out _))
-        {
-            apiId = accountInfo.ApiId;
-            apiHash = assignedApiHash;
-        }
-        else if (!TryGetTelegramApi(configuration, out apiId, out apiHash, out var apiError))
-        {
-            throw new InvalidOperationException(apiError);
-        }
-        if (!TelegramDeviceProfileCatalog.TryNormalizeSelectableKey(configuration, deviceProfileKey, out var selectedDeviceProfileKey))
-            throw new InvalidOperationException("登录设备指纹不存在或已停用");
-        var savedDeviceProfileKey = selectedDeviceProfileKey ?? TelegramDeviceProfileCatalog.ResolveDefaultKey(configuration);
-
-
-        var sessionsPath = configuration["Telegram:SessionsPath"] ?? "sessions";
-        var phoneDigits = PhoneNumberFormatter.NormalizeToDigits(accountInfo.Phone);
-        if (string.IsNullOrWhiteSpace(phoneDigits))
-            throw new InvalidOperationException("手机号无效，无法保存账号");
-
-        var normalizedTwoFactorPassword = NormalizeNullable(twoFactorPasswordToSave);
-        var existing = await accountManagement.GetAccountByPhoneAsync(phoneDigits);
-        if (existing != null)
-        {
-            existing.SessionPath = Path.Combine(sessionsPath, $"{phoneDigits}.session");
-            existing.UserId = accountInfo.TelegramUserId;
-            existing.Username = accountInfo.Username;
-            existing.Nickname = BuildNickname(accountInfo);
-            existing.IsActive = activate;
-            existing.ApiId = apiId;
-            existing.ApiHash = apiHash;
-            existing.DeviceProfileKey = savedDeviceProfileKey;
-            existing.TelegramStatusSummary = "正常";
-            existing.TelegramStatusDetails = null;
-            existing.TelegramStatusOk = true;
-            existing.TelegramStatusCheckedAtUtc = DateTime.UtcNow;
-            existing.LastSyncAt = DateTime.UtcNow;
-            existing.LastLoginAt = DateTime.UtcNow;
-            if (normalizedTwoFactorPassword != null)
-                existing.TwoFactorPassword = normalizedTwoFactorPassword;
-            await accountManagement.UpdateAccountAsync(existing);
-            return existing;
-        }
-
-        var account = new Account
-        {
-            Phone = phoneDigits,
-            UserId = accountInfo.TelegramUserId,
-            Nickname = BuildNickname(accountInfo),
-            Username = accountInfo.Username,
-            SessionPath = Path.Combine(sessionsPath, $"{phoneDigits}.session"),
-            ApiId = apiId,
-            ApiHash = apiHash,
-            DeviceProfileKey = savedDeviceProfileKey,
-            IsActive = activate,
-            TwoFactorPassword = normalizedTwoFactorPassword,
-            CreatedAt = DateTime.UtcNow,
-            LastSyncAt = DateTime.UtcNow,
-            LastLoginAt = DateTime.UtcNow
-        };
-
-        return await accountManagement.CreateAccountAsync(account);
-    }
-
-    private static string? BuildNickname(AccountInfo accountInfo)
-    {
-        var first = accountInfo.FirstName?.Trim();
-        var last = accountInfo.LastName?.Trim();
-        var display = string.Join(" ", new[] { first, last }.Where(s => !string.IsNullOrWhiteSpace(s)));
-        if (!string.IsNullOrWhiteSpace(display))
-            return display;
-
-        return string.IsNullOrWhiteSpace(accountInfo.Username) ? null : accountInfo.Username.Trim();
     }
 
     private static IResult? ValidateTaskSubmission(string? taskType, string? config)
@@ -7610,25 +7716,6 @@ public static class PanelAdminApiEndpoints
             .Where(x => x > 0)
             .Distinct()
             .ToList();
-    }
-
-    private static bool TryGetTelegramApi(
-        IConfiguration configuration,
-        out int apiId,
-        out string apiHash,
-        out string error)
-    {
-        if (!TelegramApiProfilePool.TrySelectDefault(configuration, out var credentials, out error))
-        {
-            apiId = 0;
-            apiHash = string.Empty;
-            return false;
-        }
-
-        apiId = credentials.ApiId;
-        apiHash = credentials.ApiHash;
-        error = string.Empty;
-        return true;
     }
 
     private static string? NormalizeRemark(string? value)
@@ -8343,7 +8430,18 @@ public sealed record AccountListItemDto(
     bool? TelegramStatusOk,
     DateTime? TelegramStatusCheckedAtUtc,
     bool UseGlobalProxy,
-    AccountProxySummaryDto? Proxy);
+    AccountProxySummaryDto? Proxy,
+    DateTimeOffset? TwoFactorResetUntilUtc,
+    bool TwoFactorResetReady,
+    AccountProxyStatusDto? GlobalProxyStatus = null,
+    DateTime? LastLoginAt = null);
+
+public sealed record AccountProxyStatusDto(
+    int Id,
+    string Protocol,
+    bool IsEnabled,
+    string TestStatus,
+    DateTime? LastTestedAtUtc);
 
 public sealed record AccountProxySummaryDto(
     int Id,
@@ -8355,7 +8453,8 @@ public sealed record AccountProxySummaryDto(
     string? ResinPlatform,
     bool IsEnabled,
     string TestStatus,
-    string? EgressIp);
+    string? EgressIp,
+    DateTime? LastTestedAtUtc = null);
 
 public sealed record AccountDetailDto(
     int Id,
@@ -8374,7 +8473,9 @@ public sealed record AccountDetailDto(
     DateTime CreatedAt,
     DateTime? EstimatedRegistrationAt,
     DateTime LastSyncAt,
-    DateTime? LastLoginAt);
+    DateTime? LastLoginAt,
+    TelegramClientDeviceProfile? DeviceProfile = null,
+    string? DeviceProfileError = null);
 
 public sealed record TelegramSystemMessageDto(int Id, DateTime? DateUtc, string Text);
 
@@ -8416,7 +8517,8 @@ public sealed record AccountGroupMembershipDto(
     bool IsAdmin,
     string? CategoryName,
     int MemberCount,
-    DateTime SyncedAt);
+    DateTime SyncedAt,
+    long TelegramId);
 
 public sealed record AccountOperationItemDto(
     int AccountId,
@@ -8488,10 +8590,12 @@ public sealed record ImportResultDto(
     int? ProxyLine = null,
     int? ProxyId = null,
     string? ProxyName = null,
-    string? ProxyEgressIp = null);
+    string? ProxyEgressIp = null,
+    int? AccountId = null);
 public sealed record ImportAccountsResponseDto(
     IReadOnlyList<ImportResultDto> Results,
     IReadOnlyList<AccountListItemDto> Accounts);
+public sealed record LoginAccountOptionDto(int Id, int DisplayNumber, string DisplayPhone, string? Nickname, string? Username);
 public sealed record AccountLoginResponseDto(
     bool Success,
     int LoginId,
@@ -8546,6 +8650,8 @@ public sealed record ChangeTwoFactorPasswordRequestDto(
 public sealed record ResetTwoFactorPasswordRequestDto(IReadOnlyList<int> AccountIds);
 public sealed record SetTwoFactorRecoveryEmailRequestDto(string? CurrentPassword, string? Email);
 public sealed record SetLoginEmailRequestDto(string? Email);
+public sealed record ChangePhoneRequestDto(string? Phone);
+public sealed record ConfirmChangePhoneRequestDto(string? Code);
 public sealed record ConfirmEmailCodeRequestDto(string? Code);
 public sealed record BatchChangeRecoveryEmailRequestDto(
     IReadOnlyList<int> AccountIds,
@@ -8568,7 +8674,8 @@ public sealed record ImportStringSessionRequestDto(
     int? ProxyId,
     string? DeviceProfileKey,
     bool AcceptWarpTerms = false,
-    string? WarpRequestId = null);
+    string? WarpRequestId = null,
+    int? AccountId = null);
 public sealed record StartAccountLoginRequestDto(
     string? Phone,
     int LoginId = 0,
@@ -8583,7 +8690,8 @@ public sealed record StartAccountQrLoginRequestDto(
     int? ProxyId = null,
     string? DeviceProfileKey = null,
     bool AcceptWarpTerms = false,
-    string? WarpRequestId = null);
+    string? WarpRequestId = null,
+    int? AccountId = null);
 public sealed record AccountLoginSessionRequestDto(int LoginId);
 public sealed record AccountLoginCodeRequestDto(int LoginId, string? Code);
 public sealed record AccountLoginPasswordRequestDto(int LoginId, string? Password, bool? SaveTwoFactorPassword = null);
@@ -8766,6 +8874,7 @@ public sealed record SettingsDto(
     AiSettingsDto Ai,
     BatchSettingsDto Batch,
     SyncSettingsDto Sync,
+    string AccountOnlineMode,
     BotAutoSyncSettingsDto BotAutoSync,
     TelegramStatusAutoRefreshSettingsDto TelegramStatus,
     LoggingSettingsDto Logging,
@@ -8802,10 +8911,10 @@ public sealed record UpdateModeRequestDto(string? Mode);
 public sealed record UpdateModeResultDto(bool Success, string Mode, string Message);
 
 public sealed record TelegramApiSettingsDto(
-    string ApiId,
-    string ApiHash,
+    string? ApiId = null,
+    string? ApiHash = null,
     IReadOnlyList<TelegramApiProfileDto>? Profiles = null,
-    bool OfficialApiEnabled = true,
+    bool? OfficialApiEnabled = null,
     IReadOnlyList<TelegramDeviceProfileDto>? DeviceProfiles = null,
     string? DefaultDeviceProfileKey = null,
     string? EffectiveApiId = null,
@@ -8813,8 +8922,22 @@ public sealed record TelegramApiSettingsDto(
     string? EffectiveApiName = null,
     string? OfficialApiId = null,
     string? OfficialApiName = null,
-    bool HasUsableApi = true);
-public sealed record TelegramApiProfileDto(string? Name, string? ApiId, string? ApiHash, bool Enabled = true, int Weight = 1, string? Notes = null);
+    bool HasUsableApi = true)
+{
+    public IReadOnlyList<OfficialApiProfileDto>? OfficialApiProfiles { get; init; }
+    public int AvailableApiCount { get; init; }
+    public bool MatchesOfficial => TelegramApiProfilePool.MatchesOfficial(ApiId, ApiHash);
+    public string? ApiPlatform { get; init; }
+    public IReadOnlyDictionary<int, string> KnownApiPlatforms => TelegramApiPlatform.Known;
+}
+public sealed record TelegramApiProfileDto(string? Name, string? ApiId, string? ApiHash, bool Enabled = true, int Weight = 1, string? Notes = null)
+{
+    public bool MatchesOfficial => TelegramApiProfilePool.MatchesOfficial(ApiId, ApiHash);
+    public string? Platform { get; init; }
+}
+public sealed record OfficialApiProfileDto(string Key, bool Enabled = true, int Weight = 1,
+    string? Name = null, string? ApiId = null, string? Platform = null);
+public sealed record TelegramApiSummaryDto(string Name, string ApiId);
 public sealed record TelegramDeviceProfileDto(
     string Key,
     string Name,
@@ -8825,7 +8948,10 @@ public sealed record TelegramDeviceProfileDto(
     string SystemLangCode,
     string LangCode,
     bool BuiltIn,
-    string? Notes);
+    string? Notes)
+{
+    public IReadOnlyList<TelegramApiSummaryDto>? MatchingApis { get; init; }
+}
 public sealed record GlobalProxySettingsDto(
     bool Enabled,
     string? Protocol,
@@ -8856,10 +8982,13 @@ public sealed record AiSettingsDto(string Endpoint, string ApiKey, string Defaul
 public sealed record AiTestResultDto(bool Success, string? Model, string? ResponseText, string? Error);
 public sealed record BatchSettingsDto(int DefaultDelayMs, int MaxConcurrent, int HistoryRetentionLimit, bool AutoRetry, int MaxRetries);
 public sealed record SyncSettingsDto(bool AutoSyncEnabled, int IntervalHours);
+public sealed record AccountOnlineModeRequest(string Mode);
 public sealed record BotAutoSyncSettingsDto(bool Enabled, int IntervalSeconds);
 public sealed record TelegramStatusAutoRefreshSettingsDto(bool Enabled, int IntervalMinutes, int BatchSize, int MinAgeMinutes, int DelayMs);
 public sealed record LoggingSettingsDto(bool Enabled, string Level, int RetentionDays);
 public sealed record TimeZoneSettingsDto(string TimeZoneId, string? EffectiveHint = null);
+public sealed record DefaultDeviceProfileRequest(string DefaultDeviceProfileKey);
+
 public sealed record SystemInfoSettingsDto(string Version, string Runtime, string Database, string? EffectiveApiId);
 public sealed record ChangeAdminPasswordRequestDto(string? CurrentPassword, string? NewPassword);
 public sealed record ChangeAdminUsernameRequestDto(string? CurrentPassword, string? NewUsername);
@@ -8918,9 +9047,13 @@ public sealed record ChatMembershipAccountDto(
     bool IsAdmin,
     DateTime SyncedAt);
 
+public sealed record ChatAssignmentOptionDto(int Id, string Title, string? Username, DateTime SyncedAt,
+    int? CreatorAccountId, string? CreatorDisplayPhone, int? CategoryId, string? CategoryName);
+
 public sealed record ChannelListItemDto(
     int Id,
     long TelegramId,
+    long? BotApiChatId,
     string Title,
     string? Username,
     int MemberCount,
@@ -8938,6 +9071,7 @@ public sealed record ChannelListItemDto(
 public sealed record GroupListItemDto(
     int Id,
     long TelegramId,
+    long? BotApiChatId,
     string Title,
     string? Username,
     int MemberCount,
@@ -8984,6 +9118,8 @@ public sealed record CreateGroupRequestDto(
     bool IsPublic,
     string? Username,
     bool IgnoreRiskWarning);
+
+public sealed record ChannelProfilePatchDto(string Operation, string? Value, string? Original, int DictionaryId = 0, int ItemId = 0);
 
 public sealed record SaveChatRequestDto(
     string? Title,
@@ -9036,7 +9172,8 @@ public sealed record SyncResultDto(
     int TotalChannelsSynced,
     int TotalGroupsSynced,
     IReadOnlyList<SyncFailureDto> Failures,
-    string Message);
+    string Message,
+    int SkippedAccounts = 0);
 
 public sealed record LinkResultDto(string Link);
 
@@ -9064,6 +9201,8 @@ public sealed record BotChannelListItemDto(
     bool? ChannelStatusOk,
     DateTime? ChannelStatusCheckedAtUtc,
     string? ChannelStatusError,
+    bool PublicLinkLost,
+    string? DirectLink,
     DateTime? CreatedAt,
     DateTime SyncedAt,
     IReadOnlyList<BotBindingDto> BoundBots);
@@ -9093,6 +9232,12 @@ public sealed record BotChannelInviteRequestDto(
     int SelectedAccountId,
     int? AccountCategoryId,
     int? DelayMs);
+public sealed record BotChannelAdminPermissionsRequestDto(
+    int BotId,
+    IReadOnlyList<int> Ids,
+    string Mode,
+    int SelectedAccountId,
+    IReadOnlyList<string>? Usernames);
 public sealed record BotAdminsByAccountTaskRequestDto(
     int BotId,
     IReadOnlyList<int> Ids,
@@ -9100,7 +9245,8 @@ public sealed record BotAdminsByAccountTaskRequestDto(
     IReadOnlyList<string> Usernames,
     int Rights,
     string? AdminTitle,
-    int? DelayMs);
+    int? DelayMs,
+    IReadOnlyDictionary<int, int>? Executors = null);
 public sealed record BotAdminsByBotTaskRequestDto(
     int BotId,
     IReadOnlyList<int> Ids,
